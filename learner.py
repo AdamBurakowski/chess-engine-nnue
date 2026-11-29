@@ -18,7 +18,7 @@ from datetime import datetime
 N_FEAT = 7 * 64
 BATCH = 8192
 ALPHA = 100.0
-CP_LIMIT = 1500
+CP_LIMIT = 500
 QUIET_DIFF = 50
 MIN_DEPTH = 15
 
@@ -37,20 +37,23 @@ NAMES = (
     "white_king_eg_pst",
 )
 
+
 def load_fen(gs, fen):
     parts = fen.split()
-    if len(parts) < 2:
+    if len(parts) < 2 or parts[1] not in ("w", "b"):
         return False
 
     ranks = parts[0].split("/")
     if len(ranks) != 8:
         return False
 
-    gs.board = [EMPTY] * 128
-    gs.white_pieces.clear()
-    gs.black_pieces.clear()
-    gs.wk_pos = -1
-    gs.bk_pos = -1
+    board = [EMPTY] * 128
+    white_pieces = gs["white_pieces"]
+    black_pieces = gs["black_pieces"]
+    white_pieces.clear()
+    black_pieces.clear()
+    wk_pos = -1
+    bk_pos = -1
 
     for r, rank in enumerate(ranks):
         c = 0
@@ -62,26 +65,29 @@ def load_fen(gs, fen):
                 if p is None or c >= 8:
                     return False
                 sq = (r << 4) | c
-                gs.board[sq] = p
+                board[sq] = p
                 if p & WHITE:
-                    gs.white_pieces.add(sq)
+                    white_pieces.add(sq)
                     if p == wK:
-                        gs.wk_pos = sq
+                        wk_pos = sq
                 else:
-                    gs.black_pieces.add(sq)
+                    black_pieces.add(sq)
                     if p == bK:
-                        gs.bk_pos = sq
+                        bk_pos = sq
                 c += 1
         if c != 8:
             return False
 
-    if gs.wk_pos == -1 or gs.bk_pos == -1:
+    if wk_pos == -1 or bk_pos == -1:
         return False
 
-    gs.white_move = (parts[1] == "w")
+    gs["board"] = board
+    gs["wk_pos"] = wk_pos
+    gs["bk_pos"] = bk_pos
+    gs["white_move"] = (parts[1] == "w")
 
     castle = parts[2] if len(parts) > 2 else "-"
-    gs.castling_rights = (
+    gs["castling_rights"] = (
         (WKS if "K" in castle else 0)
         | (WQS if "Q" in castle else 0)
         | (BKS if "k" in castle else 0)
@@ -89,51 +95,55 @@ def load_fen(gs, fen):
     )
 
     ep = parts[3] if len(parts) > 3 else "-"
-    if len(ep) == 2:
+    if len(ep) == 2 and "a" <= ep[0] <= "h" and ep[1] in ("3", "6"):
         c = ord(ep[0]) - ord("a")
         r = 8 - int(ep[1])
-        gs.en_passant_possible = (r << 4) | c if (0 <= r < 8 and 0 <= c < 8) else -1
+        gs["en_passant_possible"] = (r << 4) | c
     else:
-        gs.en_passant_possible = -1
+        gs["en_passant_possible"] = -1
 
-    gs.half_move_clock = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
-    gs.move_log.clear()
-    gs.en_passant_possible_log = [gs.en_passant_possible]
-    gs.castling_rights_log = [gs.castling_rights]
-    gs.stateLog.clear()
-    gs.checkmate = False
-    gs.stalemate = False
-    gs.in_check = False
+    gs["half_move_clock"] = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+    gs["move_log"].clear()
+    gs["san_log"].clear()
+    gs["en_passant_possible_log"] = [gs["en_passant_possible"]]
+    gs["castling_rights_log"] = [gs["castling_rights"]]
+    gs["state_log"].clear()
+    gs["checkmate"] = False
+    gs["stalemate"] = False
+    gs["in_check"] = False
 
-    h = gs.compute_zobrist_hash()
-    gs.zobristHash = h
-    gs.positionHistory = [h]
-    gs.repetitionCounts = {h: 1}
-    gs.repetitionSignature = chess_board.repetition_token(h, 1)
+    h = chess_board.compute_zobrist_hash(gs)
+    gs["zobrist_hash"] = h
+    gs["position_history"] = [h]
+    gs["repetition_counts"] = {h: 1}
+    gs["repetition_signature"] = chess_board.repetition_token(h, 1)
     return True
 
-def is_quiet(gs):
-    if gs.white_move:
-        own_k, opp_k, ally, enemy, sign = gs.wk_pos, gs.bk_pos, WHITE, BLACK, 1
-    else:
-        own_k, opp_k, ally, enemy, sign = gs.bk_pos, gs.wk_pos, BLACK, WHITE, -1
 
-    if is_square_attacked(gs.board, opp_k, ally):
+def is_quiet(gs):
+    if gs["white_move"]:
+        own_k, opp_k, ally, enemy, sign = gs["wk_pos"], gs["bk_pos"], WHITE, BLACK, 1
+    else:
+        own_k, opp_k, ally, enemy, sign = gs["bk_pos"], gs["wk_pos"], BLACK, WHITE, -1
+
+    if is_square_attacked(gs["board"], opp_k, ally):
         return False
-    if is_square_attacked(gs.board, own_k, enemy):
+    if is_square_attacked(gs["board"], own_k, enemy):
         return False
 
     static = sign * chess_engine.score_board(gs)
     q = chess_engine.quiescence(gs, -chess_engine.CHECKMATE, chess_engine.CHECKMATE, sign)
     return abs(q - static) <= QUIET_DIFF
 
+
 def extract(gs, x):
     x.fill(0.0)
     mat = 0.0
     npm = 0
+    board = gs["board"]
 
-    for sq in gs.white_pieces:
-        pt = gs.board[sq] & TYPE_MASK
+    for sq in gs["white_pieces"]:
+        pt = board[sq] & TYPE_MASK
         if pt != KING:
             sq64 = ((sq >> 4) << 3) | (sq & 7)
             x[(pt - 1) * 64 + sq64] += 1.0
@@ -142,8 +152,8 @@ def extract(gs, x):
             if pt != PAWN:
                 npm += v
 
-    for sq in gs.black_pieces:
-        pt = gs.board[sq] & TYPE_MASK
+    for sq in gs["black_pieces"]:
+        pt = board[sq] & TYPE_MASK
         if pt != KING:
             sq64 = ((7 - (sq >> 4)) << 3) | (sq & 7)
             x[(pt - 1) * 64 + sq64] -= 1.0
@@ -155,14 +165,15 @@ def extract(gs, x):
     mg = min(npm, 6400) / 6400.0
     eg = 1.0 - mg
 
-    wk64 = ((gs.wk_pos >> 4) << 3) | (gs.wk_pos & 7)
-    bk64 = ((7 - (gs.bk_pos >> 4)) << 3) | (gs.bk_pos & 7)
+    wk64 = ((gs["wk_pos"] >> 4) << 3) | (gs["wk_pos"] & 7)
+    bk64 = ((7 - (gs["bk_pos"] >> 4)) << 3) | (gs["bk_pos"] & 7)
 
     x[5 * 64 + wk64] += mg
     x[5 * 64 + bk64] -= mg
     x[6 * 64 + wk64] += eg
     x[6 * 64 + bk64] -= eg
     return mat
+
 
 def parse_limit(s):
     s = s.lower()
@@ -174,12 +185,13 @@ def parse_limit(s):
         return int(s[:-1]) * 1_000_000
     return int(s)
 
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "lichess_eval_subset.jsonl"
     limit = parse_limit(sys.argv[2]) if len(sys.argv) > 2 else 100_000
     tag = f"_{sys.argv[3]}" if len(sys.argv) > 3 else ""
 
-    gs = chess_board.GameState()
+    gs = chess_board.create_game_state()
     XtX = np.zeros((N_FEAT, N_FEAT), dtype=np.float64)
     Xtr = np.zeros(N_FEAT, dtype=np.float64)
     X_buf = np.zeros((BATCH, N_FEAT), dtype=np.float64)
@@ -269,6 +281,7 @@ def main():
     print(f"\nDone in {time.perf_counter() - t0:.1f}s (kept={kept})")
     print(f"Saved history to: {history_path}\n")
     print(out_text)
+
 
 if __name__ == "__main__":
     main()
