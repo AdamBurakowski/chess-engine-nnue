@@ -9,88 +9,46 @@ from chess_board import (
     gen_pseudo_legal_moves, get_search_key, make_move, undo_move,
 )
 import time
+import importlib.util
 
 nodes = 0
 
-# Piece-Square Tables from Tomasz Michniewski's Simplified Evaluation Function
-piece_value = [0, 100, 320, 330, 500, 900, 0]
+piece_value = []
 
-white_pawn_pst = (
-     0,   0,   0,   0,   0,   0,   0,   0,
-    50,  50,  50,  50,  50,  50,  50,  50,
-    10,  10,  20,  30,  30,  20,  10,  10,
-     5,   5,  10,  25,  25,  10,   5,   5,
-     0,   0,   0,  20,  20,   0,   0,   0,
-     5,  -5, -10,   0,   0, -10,  -5,   5,
-     5,  10,  10, -20, -20,  10,  10,   5,
-     0,   0,   0,   0,   0,   0,   0,   0,
-)
+white_pawn_pst = ()
+white_knight_pst = ()
+white_bishop_pst = ()
+white_rook_pst = ()
+white_queen_pst = ()
+white_king_mg_pst = ()
+white_king_eg_pst = ()
 
-white_knight_pst = (
-    -50, -40, -30, -30, -30, -30, -40, -50,
-    -40, -20,   0,   0,   0,   0, -20, -40,
-    -30,   0,  10,  15,  15,  10,   0, -30,
-    -30,   5,  15,  20,  20,  15,   5, -30,
-    -30,   0,  15,  20,  20,  15,   0, -30,
-    -30,   5,  10,  15,  15,  10,   5, -30,
-    -40, -20,   0,   5,   5,   0, -20, -40,
-    -50, -40, -30, -30, -30, -30, -40, -50,
-)
+def load_weights(filepath, depth=6, max_q_depth=8):
+    global piece_value, DEPTH, MAX_Q_DEPTH
 
-white_bishop_pst = (
-    -20, -10, -10, -10, -10, -10, -10, -20,
-    -10,   0,   0,   0,   0,   0,   0, -10,
-    -10,   0,   5,  10,  10,   5,   0, -10,
-    -10,   5,   5,  10,  10,   5,   5, -10,
-    -10,   0,  10,  10,  10,  10,   0, -10,
-    -10,  10,  10,  10,  10,  10,  10, -10,
-    -10,   5,   0,   0,   0,   0,   5, -10,
-    -20, -10, -10, -10, -10, -10, -10, -20,
-)
+    spec = importlib.util.spec_from_file_location(r"I don't even know why it has to be here ¯\_(ツ)_/¯", filepath)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
 
-white_rook_pst = (
-     0,   0,   0,   0,   0,   0,   0,   0,
-     5,  10,  10,  10,  10,  10,  10,   5,
-    -5,   0,   0,   0,   0,   0,   0,  -5,
-    -5,   0,   0,   0,   0,   0,   0,  -5,
-    -5,   0,   0,   0,   0,   0,   0,  -5,
-    -5,   0,   0,   0,   0,   0,   0,  -5,
-    -5,   0,   0,   0,   0,   0,   0,  -5,
-     0,   0,   0,   5,   5,   0,   0,   0,
-)
+    piece_value = list(mod.piece_value)
+    DEPTH = depth
+    MAX_Q_DEPTH = max_q_depth
+    transposition_table.clear()
 
-white_queen_pst = (
-    -20, -10, -10,  -5,  -5, -10, -10, -20,
-    -10,   0,   0,   0,   0,   0,   0, -10,
-    -10,   0,   5,   5,   5,   5,   0, -10,
-     -5,   0,   5,   5,   5,   5,   0,  -5,
-      0,   0,   5,   5,   5,   5,   0,  -5,
-    -10,   5,   5,   5,   5,   5,   0, -10,
-    -10,   0,   5,   0,   0,   0,   0, -10,
-    -20, -10, -10,  -5,  -5, -10, -10, -20,
-)
+    pst_defs = (
+        (PAWN,   mod.white_pawn_pst),
+        (KNIGHT, mod.white_knight_pst),
+        (BISHOP, mod.white_bishop_pst),
+        (ROOK,   mod.white_rook_pst),
+        (QUEEN,  mod.white_queen_pst),
+        (KING,   mod.white_king_mg_pst),
+    )
+    for ptype, grid_64 in pst_defs:
+        piece_position_scores[WHITE | ptype] = to_0x88_pst(grid_64, flip=False)
+        piece_position_scores[BLACK | ptype] = to_0x88_pst(grid_64, flip=True)
 
-white_king_mg_pst = (
-    -30, -40, -40, -50, -50, -40, -40, -30,
-    -30, -40, -40, -50, -50, -40, -40, -30,
-    -30, -40, -40, -50, -50, -40, -40, -30,
-    -30, -40, -40, -50, -50, -40, -40, -30,
-    -20, -30, -30, -40, -40, -30, -30, -20,
-    -10, -20, -20, -20, -20, -20, -20, -10,
-     20,  20,   0,   0,   0,   0,  20,  20,
-     20,  30,  10,   0,   0,  10,  30,  20,
-)
-
-white_king_eg_pst = (
-    -50, -40, -30, -20, -20, -30, -40, -50,
-    -30, -20, -10,   0,   0, -10, -20, -30,
-    -30, -10,  20,  30,  30,  20, -10, -30,
-    -30, -10,  30,  40,  40,  30, -10, -30,
-    -30, -10,  30,  40,  40,  30, -10, -30,
-    -30, -10,  20,  30,  30,  20, -10, -30,
-    -30, -30,   0,   0,   0,   0, -30, -30,
-    -50, -30, -30, -30, -30, -30, -30, -50,
-)
+    king_eg_position_scores[WHITE | KING] = to_0x88_pst(mod.white_king_eg_pst, flip=False)
+    king_eg_position_scores[BLACK | KING] = to_0x88_pst(mod.white_king_eg_pst, flip=True)
 
 def to_0x88_pst(pst_64, flip=False):
     pst = [0] * 128
@@ -439,7 +397,8 @@ def score_board(gs):
             if piece_type != PAWN:
                 non_pawn_material += val
 
-    mg_phase = min(non_pawn_material, 6400) / 6400.0
+    max_non_pawn = 4 * piece_value[KNIGHT] + 4 * piece_value[BISHOP] + 4 * piece_value[ROOK] + 2 * piece_value[QUEEN]
+    mg_phase = min(non_pawn_material, max_non_pawn) / max(1, max_non_pawn)
     eg_phase = 1.0 - mg_phase
 
     wk_score = (

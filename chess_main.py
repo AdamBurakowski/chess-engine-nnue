@@ -5,6 +5,7 @@
 from multiprocessing import Process, Queue
 import time
 import math
+import os
 
 from chess_board import (
     BISHOP, BLACK, COLOR_MASK, EMPTY, KING, KNIGHT, QUEEN, ROOK, WHITE,
@@ -48,6 +49,8 @@ WHITE_AI_BTN = (220, 540, 250, 82)
 BLACK_HUMAN_BTN = (554, 440, 250, 82)
 BLACK_AI_BTN = (554, 540, 250, 82)
 CONFIRM_BTN = (397, 680, 230, 76)
+BACK_BTN = (230, 680, 230, 76)
+START_BTN = (564, 680, 230, 76)
 
 def load_sprites(p):
     sprites = {}
@@ -63,6 +66,7 @@ def load_fonts(p):
         "menu_btn": p.font.SysFont("Arial", 28, bold=True),
         "confirm": p.font.SysFont("Arial", 30, bold=True),
         "banner": p.font.SysFont("Bebas Neue", 68, bold=True),
+        "menu_small": p.font.SysFont("Arial", 21, bold=True),
     }
 
 def sq_to_xy(sq):
@@ -78,7 +82,16 @@ def xy_to_sq(pos):
 def is_human_ply(ui):
     return ui["human_white"] if ui["gs"]["white_move"] else ui["human_black"]
 
-def engine_worker(task_q, res_q):
+def list_weight_files(folder="weights"):
+    os.makedirs(folder, exist_ok=True)
+    return sorted(f for f in os.listdir(folder) if f.endswith(".py"))
+
+def engine_worker(task_q, res_q, cfg):
+    chess_engine.load_weights(
+        os.path.join("weights", cfg["weights"]),
+        depth=cfg["depth"],
+        max_q_depth=cfg["q_depth"],
+    )
     while True:
         job = task_q.get()
         if job is None:
@@ -88,31 +101,38 @@ def engine_worker(task_q, res_q):
         res_q.put((job_id, best_move))
 
 def start_engine(ui):
-    if ui["engine_process"] is not None and ui["engine_process"].is_alive():
-        return
-    task_q = Queue()
-    res_q = Queue()
-    proc = Process(target=engine_worker, args=(task_q, res_q), daemon=True)
-    proc.start()
-    ui["engine_process"] = proc
-    ui["engine_task_q"] = task_q
-    ui["engine_res_q"] = res_q
-    ui["engine_busy"] = False
+    for side, is_human in ((True, ui["human_white"]), (False, ui["human_black"])):
+        if is_human:
+            continue
+        eng = ui["engines"][side]
+        if eng is not None and eng["proc"].is_alive():
+            continue
+
+        raw = ui["engine_cfg"][side]
+        cfg = {
+            "weights": ui["weight_files"][raw["weight_idx"]],
+            "depth": raw["depth"],
+            "q_depth": raw["q_depth"],
+        }
+        task_q, res_q = Queue(), Queue()
+        proc = Process(target=engine_worker, args=(task_q, res_q, cfg), daemon=True)
+        proc.start()
+        ui["engines"][side] = {
+            "proc": proc, "task_q": task_q, "res_q": res_q,
+            "busy": False, "job_id": 0,
+        }
 
 def kill_engine(ui, restart=False):
-    proc = ui["engine_process"]
-    if proc is not None:
-        if proc.is_alive():
-            if ui["engine_busy"]:
-                proc.terminate()
-            else:
-                ui["engine_task_q"].put(None)
-            proc.join(timeout=0.1)
-        ui["engine_process"] = None
-        ui["engine_task_q"] = None
-        ui["engine_res_q"] = None
-        ui["engine_busy"] = False
-
+    for side in (True, False):
+        eng = ui["engines"][side]
+        if eng is not None:
+            if eng["proc"].is_alive():
+                if eng["busy"]:
+                    eng["proc"].terminate()
+                else:
+                    eng["task_q"].put(None)
+                eng["proc"].join(timeout=0.1)
+            ui["engines"][side] = None
     if restart:
         start_engine(ui)
 
@@ -182,14 +202,14 @@ def handle_event(p, screen, clock, sprites, fonts, ui, event):
         ui["running"] = False
         return
 
-    if event.type == p.MOUSEWHEEL and not ui["menu_open"]:
+    if event.type == p.MOUSEWHEEL and ui["menu_step"] is None:
         mx, _ = p.mouse.get_pos()
         if mx >= BOARD_SIZE:
             ui["log_scroll"] -= event.y * 60
         return
 
     if event.type == p.MOUSEBUTTONDOWN:
-        if not ui["menu_open"] and event.button in (4, 5):
+        if ui["menu_step"] is None and event.button in (4, 5):
             if event.pos[0] >= BOARD_SIZE:
                 ui["log_scroll"] += -60 if event.button == 4 else 60
             return
@@ -207,7 +227,7 @@ def handle_event(p, screen, clock, sprites, fonts, ui, event):
             on_rmb_up(ui, event.pos)
         return
 
-    if event.type == p.KEYDOWN and not ui["menu_open"]:
+    if event.type == p.KEYDOWN and ui["menu_step"] is None:
         if event.key == p.K_ESCAPE and ui["pending_promo"] is not None:
             ui["pending_promo"] = None
             deselect_sq(ui)
@@ -230,14 +250,14 @@ def is_valid_arrow(src, dst):
     return is_slider or is_knight
 
 def on_rmb(ui, pos):
-    if ui["menu_open"] or ui["pending_promo"] is not None:
+    if ui["menu_step"] is not None or ui["pending_promo"] is not None:
         return
     ui["rmb_start_sq"] = xy_to_sq(pos)
 
 def on_rmb_up(ui, pos):
     start_sq = ui["rmb_start_sq"]
     ui["rmb_start_sq"] = None
-    if start_sq is None or ui["menu_open"] or ui["pending_promo"] is not None:
+    if start_sq is None or ui["menu_step"] is not None or ui["pending_promo"] is not None:
         return
 
     end_sq = xy_to_sq(pos)
@@ -257,7 +277,7 @@ def on_rmb_up(ui, pos):
             ui["arrows"].add(arrow)
 
 def on_lmb(p, screen, clock, sprites, fonts, ui, pos):
-    if ui["menu_open"]:
+    if ui["menu_step"] == "players":
         if p.Rect(WHITE_HUMAN_BTN).collidepoint(pos):
             ui["human_white"] = True
         elif p.Rect(WHITE_AI_BTN).collidepoint(pos):
@@ -269,9 +289,41 @@ def on_lmb(p, screen, clock, sprites, fonts, ui, pos):
             ui["human_black"] = False
 
         if p.Rect(CONFIRM_BTN).collidepoint(pos):
-            ui["menu_open"] = False
+            if ui["human_white"] and ui["human_black"]:
+                ui["menu_step"] = None
+            else:
+                ui["weight_files"] = list_weight_files()
+                ui["menu_step"] = "engine_config"
             ui["engine_paused"] = False
             deselect_sq(ui)
+        return
+
+    if ui["menu_step"] == "engine_config":
+        if p.Rect(BACK_BTN).collidepoint(pos):
+            ui["menu_step"] = "players"
+            return
+
+        if p.Rect(START_BTN).collidepoint(pos):
+            ui["menu_step"] = None
+            ui["engine_paused"] = False
+            deselect_sq(ui)
+            start_engine(ui)
+            return
+
+        for side, is_human in ((True, ui["human_white"]), (False, ui["human_black"])):
+            if is_human:
+                continue
+            cfg = ui["engine_cfg"][side]
+            for key, minus_rect, _, plus_rect in engine_stepper_rows(p, side):
+                delta = -1 if minus_rect.collidepoint(pos) else (1 if plus_rect.collidepoint(pos) else 0)
+                if not delta:
+                    continue
+                if key == "weight_idx" and ui["weight_files"]:
+                    cfg["weight_idx"] = (cfg["weight_idx"] + delta) % len(ui["weight_files"])
+                elif key == "depth":
+                    cfg["depth"] = max(1, min(10, cfg["depth"] + delta))
+                elif key == "q_depth":
+                    cfg["q_depth"] = max(0, min(12, cfg["q_depth"] + delta * 2))
         return
 
     clear_annotations(ui)
@@ -341,30 +393,58 @@ def clear_annotations(ui):
     ui["rmb_start_sq"] = None
 
 def poll_engine(p, screen, clock, sprites, fonts, ui):
-    if ui["menu_open"] or get_game_outcome(ui["gs"]) is not None or is_human_ply(ui) or ui["engine_paused"]:
+    if ui["menu_step"] is not None or get_game_outcome(ui["gs"]) is not None or is_human_ply(ui) or ui["engine_paused"]:
         return
 
-    if ui["engine_process"] is None or not ui["engine_process"].is_alive():
+    side = ui["gs"]["white_move"]
+    eng = ui["engines"][side]
+
+    if eng is None or not eng["proc"].is_alive():
         start_engine(ui)
+        eng = ui["engines"][side]
 
-    if not ui["engine_busy"]:
-        ui["engine_job_id"] += 1
-        ui["engine_busy"] = True
-        ui["engine_task_q"].put((ui["engine_job_id"], ui["gs"], ui["legal_moves"]))
+    if not eng["busy"]:
+        eng["job_id"] += 1
+        eng["busy"] = True
+        eng["task_q"].put((eng["job_id"], ui["gs"], ui["legal_moves"]))
         return
 
-    if ui["engine_res_q"].empty():
+    if eng["res_q"].empty():
         return
-    job_id, chosen = ui["engine_res_q"].get()
+    job_id, chosen = eng["res_q"].get()
 
-    ui["engine_busy"] = False
-    if job_id != ui["engine_job_id"]:
+    eng["busy"] = False
+    if job_id != eng["job_id"]:
         return
 
     if chosen is None and ui["legal_moves"]:
         chosen = ui["legal_moves"][0]
     if chosen is not None:
         exec_ply(p, screen, clock, sprites, fonts, ui, chosen, animate=True)
+
+def engine_stepper_rows(p, side):
+    col_x = 190 if side else 524
+    keys = ("weight_idx", "depth", "q_depth")
+    rows = []
+    for i, key in enumerate(keys):
+        y = 395 + i * 75
+        minus_rect = p.Rect(col_x, y, 44, 56)
+        box_rect = p.Rect(col_x + 48, y, 214, 56)
+        plus_rect = p.Rect(col_x + 266, y, 44, 56)
+        rows.append((key, minus_rect, box_rect, plus_rect))
+    return rows
+
+def format_engine_value(ui, side, key):
+    cfg = ui["engine_cfg"][side]
+    if key == "weight_idx":
+        files = ui["weight_files"]
+        if not files:
+            return "NO FILES"
+        name = files[cfg["weight_idx"]][:-3]  # ucina .py
+        return name[:15] + ".." if len(name) > 17 else name
+    if key == "depth":
+        return f"Depth: {cfg['depth']}"
+    return f"Q-Depth: {cfg['q_depth']}" if cfg["q_depth"] > 0 else "Q-Depth: OFF"
 
 # RENDERING
 
@@ -373,6 +453,42 @@ def draw_tiles(p, surface):
         row, col = divmod(idx, 8)
         color = LIGHT_TILE if (row + col) % 2 == 0 else DARK_TILE
         p.draw.rect(surface, color, (col * TILE_SIZE, row * TILE_SIZE, TILE_SIZE, TILE_SIZE))
+
+def max_log_scroll(gs, log_font):
+    pair_count = (len(gs["move_log"]) + 1) // 2
+    padding = 10
+    row_height = log_font.get_linesize() + 4
+    viewport_h = WINDOW_HEIGHT - 2 * padding
+    return max(0, pair_count * row_height - viewport_h)
+
+def draw_move_log(p, screen, log_font, ui):
+    panel = p.Rect(BOARD_SIZE, 0, LOG_PANEL_WIDTH, WINDOW_HEIGHT)
+    p.draw.rect(screen, (0, 0, 0), panel)
+
+    sans = ui["gs"]["san_log"]  # Sans Undertale
+    rows = [
+        f"{i // 2 + 1}. {sans[i]}"
+        + (f" {sans[i + 1]}" if i + 1 < len(sans) else "")
+        for i in range(0, len(sans), 2)
+    ]
+
+    padding = 10
+    bar_w = 10
+    row_h = log_font.get_linesize() + 4
+    viewport_h = WINDOW_HEIGHT - 2 * padding
+    content_h = len(rows) * row_h
+    max_scroll = max(0, content_h - viewport_h)
+    ui["log_scroll"] = max(0, min(ui["log_scroll"], max_scroll))
+
+    text_w = LOG_PANEL_WIDTH - 2 * padding - (bar_w + 6 if max_scroll > 0 else 0)
+    clip_rect = p.Rect(BOARD_SIZE + padding, padding, text_w, viewport_h)
+
+    prev_clip = screen.get_clip()
+    screen.set_clip(clip_rect)
+    for idx, line in enumerate(rows):
+        surf = log_font.render(line, True, (255, 255, 255))
+        screen.blit(surf, (BOARD_SIZE + padding, padding + idx * row_h - ui["log_scroll"]))
+    screen.set_clip(prev_clip)
 
 def draw_pieces(surface, board, sprites, exclude_sq=None):
     for row in range(8):
@@ -638,68 +754,57 @@ def draw_menu_overlay(p, screen, sprites, fonts, ui):
     p.draw.rect(screen, (35, 38, 46), panel)
     p.draw.rect(screen, (205, 205, 215), panel, 3)
 
-    title = fonts["menu_title"].render("Choose players", True, (255, 255, 255))
-    screen.blit(title, title.get_rect(center=(BOARD_SIZE // 2, 285)))
+    is_players = ui["menu_step"] == "players"
+    title_text = "Choose players" if is_players else "Configure AI"
+    title = fonts["menu_title"].render(title_text, True, (255, 255, 255))
+    screen.blit(title, title.get_rect(center=(BOARD_SIZE // 2, 275)))
 
-    white_icon = p.transform.smoothscale(sprites[wK], (96, 96))
-    black_icon = p.transform.smoothscale(sprites[bK], (96, 96))
-    screen.blit(white_icon, white_icon.get_rect(center=(345, 365)))
-    screen.blit(black_icon, black_icon.get_rect(center=(679, 365)))
+    white_icon = p.transform.smoothscale(sprites[wK], (84, 84))
+    black_icon = p.transform.smoothscale(sprites[bK], (84, 84))
+    screen.blit(white_icon, white_icon.get_rect(center=(345, 345)))
+    screen.blit(black_icon, black_icon.get_rect(center=(679, 345)))
 
-    draw_toggle_btn(p, screen, fonts["menu_btn"], WHITE_HUMAN_BTN, "HUMAN", ui["human_white"])
-    draw_toggle_btn(p, screen, fonts["menu_btn"], WHITE_AI_BTN, "AI", not ui["human_white"])
-    draw_toggle_btn(p, screen, fonts["menu_btn"], BLACK_HUMAN_BTN, "HUMAN", ui["human_black"])
-    draw_toggle_btn(p, screen, fonts["menu_btn"], BLACK_AI_BTN, "AI", not ui["human_black"])
+    if is_players:
+        draw_toggle_btn(p, screen, fonts["menu_btn"], WHITE_HUMAN_BTN, "HUMAN", ui["human_white"])
+        draw_toggle_btn(p, screen, fonts["menu_btn"], WHITE_AI_BTN, "AI", not ui["human_white"])
+        draw_toggle_btn(p, screen, fonts["menu_btn"], BLACK_HUMAN_BTN, "HUMAN", ui["human_black"])
+        draw_toggle_btn(p, screen, fonts["menu_btn"], BLACK_AI_BTN, "AI", not ui["human_black"])
 
-    confirm = p.Rect(CONFIRM_BTN)
-    p.draw.rect(screen, (75, 105, 155), confirm)
-    p.draw.rect(screen, (190, 210, 245), confirm, 3)
-    label = fonts["confirm"].render("CONFIRM", True, (255, 255, 255))
-    screen.blit(label, label.get_rect(center=confirm.center))
+        confirm = p.Rect(CONFIRM_BTN)
+        p.draw.rect(screen, (75, 105, 155), confirm)
+        p.draw.rect(screen, (190, 210, 245), confirm, 3)
+        label = fonts["confirm"].render("CONFIRM", True, (255, 255, 255))
+        screen.blit(label, label.get_rect(center=confirm.center))
+        return
 
-def max_log_scroll(gs, log_font):
-    pair_count = (len(gs["move_log"]) + 1) // 2
-    padding = 10
-    row_height = log_font.get_linesize() + 4
-    viewport_h = WINDOW_HEIGHT - 2 * padding
-    return max(0, pair_count * row_height - viewport_h)
+    for side, is_human in ((True, ui["human_white"]), (False, ui["human_black"])):
+        if is_human:
+            col_x = 190 if side else 524
+            box = p.Rect(col_x, 395, 310, 206)
+            p.draw.rect(screen, (45, 49, 58), box)
+            p.draw.rect(screen, (95, 100, 110), box, 2)
+            lbl = fonts["menu_btn"].render("HUMAN", True, (150, 155, 165))
+            screen.blit(lbl, lbl.get_rect(center=box.center))
+            continue
 
-def draw_move_log(p, screen, log_font, ui):
-    panel = p.Rect(BOARD_SIZE, 0, LOG_PANEL_WIDTH, WINDOW_HEIGHT)
-    p.draw.rect(screen, (0, 0, 0), panel)
+        for key, minus_rect, box_rect, plus_rect in engine_stepper_rows(p, side):
+            draw_toggle_btn(p, screen, fonts["menu_btn"], minus_rect, "<", False)
+            draw_toggle_btn(p, screen, fonts["menu_btn"], plus_rect, ">", False)
 
-    sans = ui["gs"]["san_log"]  # Sans Undertale
-    rows = [
-        f"{i // 2 + 1}. {sans[i]}"
-        + (f" {sans[i + 1]}" if i + 1 < len(sans) else "")
-        for i in range(0, len(sans), 2)
-    ]
+            p.draw.rect(screen, (48, 53, 64), box_rect)
+            p.draw.rect(screen, (125, 130, 140), box_rect, 2)
+            val_lbl = fonts["menu_small"].render(format_engine_value(ui, side, key), True, (255, 255, 255))
+            screen.blit(val_lbl, val_lbl.get_rect(center=box_rect.center))
 
-    padding = 10
-    bar_w = 10
-    row_h = log_font.get_linesize() + 4
-    viewport_h = WINDOW_HEIGHT - 2 * padding
-    content_h = len(rows) * row_h
-    max_scroll = max(0, content_h - viewport_h)
-    ui["log_scroll"] = max(0, min(ui["log_scroll"], max_scroll))
-
-    text_w = LOG_PANEL_WIDTH - 2 * padding - (bar_w + 6 if max_scroll > 0 else 0)
-    clip_rect = p.Rect(BOARD_SIZE + padding, padding, text_w, viewport_h)
-
-    prev_clip = screen.get_clip()
-    screen.set_clip(clip_rect)
-    for idx, line in enumerate(rows):
-        surf = log_font.render(line, True, (255, 255, 255))
-        screen.blit(surf, (BOARD_SIZE + padding, padding + idx * row_h - ui["log_scroll"]))
-    screen.set_clip(prev_clip)
-
-    if max_scroll > 0:
-        track = p.Rect(BOARD_SIZE + LOG_PANEL_WIDTH - padding - bar_w, padding, bar_w, viewport_h)
-        p.draw.rect(screen, (65, 65, 65), track, border_radius=5)
-
-        thumb_h = max(35, int(viewport_h * viewport_h / content_h))
-        thumb_y = padding + int((ui["log_scroll"] / max_scroll) * (viewport_h - thumb_h))
-        p.draw.rect(screen, (190, 190, 190), (track.x, thumb_y, bar_w, thumb_h), border_radius=5)
+    for rect_bounds, caption, fill in (
+        (BACK_BTN, "BACK", (85, 90, 102)),
+        (START_BTN, "START", (75, 135, 95)),
+    ):
+        btn = p.Rect(rect_bounds)
+        p.draw.rect(screen, fill, btn)
+        p.draw.rect(screen, (190, 210, 245), btn, 3)
+        lbl = fonts["confirm"].render(caption, True, (255, 255, 255))
+        screen.blit(lbl, lbl.get_rect(center=btn.center))
 
 def draw_outcome_banner(p, screen, banner_font, message):
     label = banner_font.render(message, True, (255, 255, 255))
@@ -740,7 +845,7 @@ def render_frame(p, screen, sprites, fonts, ui):
 
     if ui["pending_promo"] is not None:
         draw_promo_overlay(p, screen, sprites, ui["pending_promo"])
-    if ui["menu_open"]:
+    if ui["menu_step"] is not None:
         draw_menu_overlay(p, screen, sprites, fonts, ui)
 
     outcome = get_game_outcome(ui["gs"])
@@ -767,7 +872,7 @@ def main():
         "legal_moves": gen_legal_moves(gs),
         "human_white": True,
         "human_black": False,
-        "menu_open": True,
+        "menu_step": "players",
         "selected_sq": None,
         "dragging_sq": None,
         "drag_start_time": 0.0,
@@ -784,6 +889,12 @@ def main():
         "engine_job_id": 0,
         "engine_paused": False,
         "running": True,
+        "weight_files": list_weight_files(),
+        "engine_cfg": {
+            True:  {"weight_idx": 0, "depth": 6, "q_depth": 8},
+            False: {"weight_idx": 0, "depth": 6, "q_depth": 8},
+        },
+        "engines": {True: None, False: None},
     }
 
     while ui["running"]:
