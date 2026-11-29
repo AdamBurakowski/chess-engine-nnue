@@ -15,12 +15,16 @@ from chess_board import (
 import os
 from datetime import datetime
 
-N_FEAT = 7 * 64
+PST_FEAT = 7 * 64
+N_FEAT = PST_FEAT + 5
 BATCH = 8192
-ALPHA = 100.0
-CP_LIMIT = 500
+ALPHA = 100
+CP_SCALE = 400
+K = np.log(10) / CP_SCALE
 QUIET_DIFF = 50
 MIN_DEPTH = 15
+MAX_ITERS = 20
+TOL = 1e-4
 
 PIECE_MAP = {
     "P": wP, "N": wN, "B": wB, "R": wR, "Q": wQ, "K": wK,
@@ -37,6 +41,9 @@ NAMES = (
     "white_king_eg_pst",
 )
 
+def sigmoid(z):
+    z = np.clip(z, -40, 40)
+    return 1 / (1 + np.exp(-z))
 
 def load_fen(gs, fen):
     parts = fen.split()
@@ -119,7 +126,6 @@ def load_fen(gs, fen):
     gs["repetition_signature"] = chess_board.repetition_token(h, 1)
     return True
 
-
 def is_quiet(gs):
     if gs["white_move"]:
         own_k, opp_k, ally, enemy, sign = gs["wk_pos"], gs["bk_pos"], WHITE, BLACK, 1
@@ -135,7 +141,6 @@ def is_quiet(gs):
     q = chess_engine.quiescence(gs, -chess_engine.CHECKMATE, chess_engine.CHECKMATE, sign)
     return abs(q - static) <= QUIET_DIFF
 
-
 def extract(gs, x):
     x.fill(0.0)
     mat = 0.0
@@ -147,6 +152,7 @@ def extract(gs, x):
         if pt != KING:
             sq64 = ((sq >> 4) << 3) | (sq & 7)
             x[(pt - 1) * 64 + sq64] += 1.0
+            x[PST_FEAT + (pt - 1)] += 1
             v = chess_engine.piece_value[pt]
             mat += v
             if pt != PAWN:
@@ -157,6 +163,7 @@ def extract(gs, x):
         if pt != KING:
             sq64 = ((7 - (sq >> 4)) << 3) | (sq & 7)
             x[(pt - 1) * 64 + sq64] -= 1.0
+            x[PST_FEAT + (pt - 1)] -= 1
             v = chess_engine.piece_value[pt]
             mat -= v
             if pt != PAWN:
@@ -174,6 +181,68 @@ def extract(gs, x):
     x[6 * 64 + bk64] -= eg
     return mat
 
+def extract_target(rec):
+    evals = rec.get("evals")
+    if not evals:
+        return None
+
+    best = max(evals, key=lambda e: e.get("depth", 0))
+    if best.get("depth", 0) < MIN_DEPTH:
+        return None
+
+    pvs = best.get("pvs")
+    if not pvs:
+        return None
+
+    pv0 = pvs[0]
+    if "cp" in pv0:
+        return float(sigmoid(K * pv0["cp"]))
+    if "mate" in pv0:
+        return 1 if pv0["mate"] > 0 else 0
+    return None
+
+def fit_sigmoid_irls(X, mat, y):
+    n = len(y)
+    w = np.zeros(N_FEAT, dtype=np.float64)
+    reg = ALPHA * (K ** 2)
+    eye = np.eye(N_FEAT, dtype=np.float64)
+    fixed = list(range(0, 8)) + list(range(56, 64)) + [PST_FEAT]
+
+    for it in range(1, MAX_ITERS + 1):
+        grad = reg * w
+        hess = reg * eye.copy()
+        total_loss = 0
+
+        for start in range(0, n, BATCH):
+            end = min(start + BATCH, n)
+            Xb = X[start:end].astype(np.float64)
+            z = K * (mat[start:end] + Xb @ w)
+            p = sigmoid(z)
+            yb = y[start:end]
+
+            eps = 1e-12
+            total_loss -= np.sum(yb * np.log(p + eps) + (1 - yb) * np.log(1 - p + eps))
+
+            diff = p - yb
+            weight = p * (1 - p)
+            grad += K * (Xb.T @ diff)
+            hess += (K ** 2) * (Xb.T @ (weight[:, None] * Xb))
+
+        grad[fixed] = 0
+        hess[fixed, :] = 0
+        hess[:, fixed] = 0
+        hess[fixed, fixed] = 1
+
+        step = np.linalg.solve(hess, grad)
+        w -= step
+
+        max_step = np.max(np.abs(step))
+        avg_loss = (total_loss + 0.5 * reg * np.dot(w, w)) / n
+        print(f"iter={it:2d}  bce_loss={avg_loss:.6f}  max_dw={max_step:.4f} cp")
+        if max_step < TOL:
+            break
+
+    return w
 
 def parse_limit(s):
     s = s.lower()
@@ -185,19 +254,17 @@ def parse_limit(s):
         return int(s[:-1]) * 1_000_000
     return int(s)
 
-
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else "lichess_eval_subset.jsonl"
-    limit = parse_limit(sys.argv[2]) if len(sys.argv) > 2 else 100_000
+    path = sys.argv[2] if len(sys.argv) > 2 else "lichess_eval_subset.jsonl"
+    limit = parse_limit(sys.argv[1]) if len(sys.argv) > 1 else 100_000
     tag = f"_{sys.argv[3]}" if len(sys.argv) > 3 else ""
 
     gs = chess_board.create_game_state()
-    XtX = np.zeros((N_FEAT, N_FEAT), dtype=np.float64)
-    Xtr = np.zeros(N_FEAT, dtype=np.float64)
-    X_buf = np.zeros((BATCH, N_FEAT), dtype=np.float64)
-    r_buf = np.zeros(BATCH, dtype=np.float64)
+    cap = limit if limit > 0 else 65_536
+    X = np.zeros((cap, N_FEAT), dtype=np.float32)
+    mat_arr = np.zeros(cap, dtype=np.float64)
+    y_arr = np.zeros(cap, dtype=np.float64)
 
-    b = 0
     scanned = 0
     kept = 0
     t0 = time.perf_counter()
@@ -212,56 +279,57 @@ def main():
                 print(f"scanned={scanned} kept={kept} ({scanned / dt:.0f} lines/s)")
 
             rec = json.loads(line)
-            evals = rec.get("evals")
-            if not evals:
-                continue
-
-            best = max(evals, key=lambda e: e.get("depth", 0))
-            if best.get("depth", 0) < MIN_DEPTH:
-                continue
-
-            pvs = best.get("pvs")
-            if not pvs or "cp" not in pvs[0]:
-                continue
-
-            cp = pvs[0]["cp"]
-            if abs(cp) > CP_LIMIT:
+            target = extract_target(rec)
+            if target is None:
                 continue
 
             fen = rec.get("fen")
             if not fen or not load_fen(gs, fen) or not is_quiet(gs):
                 continue
 
-            mat = extract(gs, X_buf[b])
-            r_buf[b] = cp - mat
-            b += 1
+            if kept == cap:
+                cap *= 2
+                X.resize((cap, N_FEAT), refcheck=False)
+                mat_arr.resize(cap, refcheck=False)
+                y_arr.resize(cap, refcheck=False)
+
+            mat_arr[kept] = extract(gs, X[kept])
+            y_arr[kept] = target
             kept += 1
-
-            if b == BATCH:
-                XtX += X_buf.T @ X_buf
-                Xtr += X_buf.T @ r_buf
-                b = 0
-
-    if b > 0:
-        XtX += X_buf[:b].T @ X_buf[:b]
-        Xtr += X_buf[:b].T @ r_buf[:b]
 
     if kept == 0:
         sys.exit("Error: 0 quiet positions kept.")
 
-    w = np.linalg.solve(XtX + ALPHA * np.eye(N_FEAT), Xtr)
-    w[0:8] = 0.0
-    w[56:64] = 0.0
+    X = X[:kept]
+    mat_arr = mat_arr[:kept]
+    y_arr = y_arr[:kept]
+
+    print(f"\nFitting sigmoid model on {kept} positions from {path}...")
+    w = fit_sigmoid_irls(X, mat_arr, y_arr)
+
+    tuned_piece_value = list(chess_engine.piece_value)
+
+    for i in range(5):
+        grid = w[i * 64 : (i + 1) * 64]
+        if i == 0:
+            mean_val = float(np.mean(grid[8:56]))
+            grid[8:56] -= mean_val
+        else:
+            mean_val = float(np.mean(grid))
+            grid -= mean_val
+        tuned_piece_value[i + 1] = int(round(tuned_piece_value[i + 1] + w[PST_FEAT + i] + mean_val))
+
+    tuned_piece_value = tuple(tuned_piece_value)
 
     os.makedirs("tuned_weights", exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"weights_{timestamp}_kept{kept}_a{int(ALPHA)}{tag}.py"
+    filename = f"weights_{timestamp}_kept{kept}_a{int(ALPHA)}_sig{tag}.py"
     history_path = os.path.join("tuned_weights", filename)
 
     header = (
         f"# timestamp={timestamp} kept={kept} "
-        f"ALPHA={ALPHA} CP_LIMIT={CP_LIMIT} QUIET_DIFF={QUIET_DIFF} MIN_DEPTH={MIN_DEPTH}\n"
-        f"# piece_value={chess_engine.piece_value}\n"
+        f"ALPHA={ALPHA} CP_SCALE={CP_SCALE} QUIET_DIFF={QUIET_DIFF} MIN_DEPTH={MIN_DEPTH}\n"
+        f"piece_value = {tuned_piece_value}\n\n"
     )
 
     lines = [header]
@@ -281,7 +349,6 @@ def main():
     print(f"\nDone in {time.perf_counter() - t0:.1f}s (kept={kept})")
     print(f"Saved history to: {history_path}\n")
     print(out_text)
-
 
 if __name__ == "__main__":
     main()
