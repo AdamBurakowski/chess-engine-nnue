@@ -1,5 +1,8 @@
 # Piece-Square Tables from Tomasz Michniewski's Simplified Evaluation Function
-piece_value = [0, 100, 320, 330, 500, 900, 0]
+import os
+import struct
+
+piece_value = (0, 100, 320, 330, 500, 900, 0)
 
 white_pawn_pst = (
      0,   0,   0,   0,   0,   0,   0,   0,
@@ -77,3 +80,30 @@ white_king_eg_pst = (
     -30, -30,   0,   0,   0,   0, -30, -30,
     -50, -30, -30, -30, -30, -30, -30, -50,
 )
+
+non_king_psts = (
+    (1, white_pawn_pst),
+    (2, white_knight_pst),
+    (3, white_bishop_pst),
+    (4, white_rook_pst),
+    (5, white_queen_pst),
+)
+
+weights = [0] * 768
+
+for ptype, pst in non_king_psts:
+    base = piece_value[ptype]
+    for sq in range(64):
+        val = base + pst[sq]
+        weights[(ptype - 1) * 64 + sq] = val
+        weights[(5 + ptype) * 64 + sq] = val
+
+for sq in range(64):
+    weights[5 * 64 + sq] = white_king_mg_pst[sq]
+    weights[11 * 64 + sq] = white_king_eg_pst[sq]
+
+os.makedirs("weights", exist_ok=True)
+with open("michniewski.bin", "wb") as f:
+    f.write(struct.pack("<768h", *weights))
+
+print("Saved michniewski.bin (1536 bytes)")
