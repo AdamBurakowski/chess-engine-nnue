@@ -1,54 +1,43 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 # Robot doing robot things
+import time
+import struct
+
 from chess_board import (
     PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING,
-    WHITE, BLACK, wP, bP, TYPE_MASK,
+    WHITE, BLACK, TYPE_MASK,
     move_start, move_end, move_piece, move_captured,
     move_promo, move_is_castle, is_square_attacked,
     gen_pseudo_legal_moves, get_search_key, make_move, undo_move,
 )
-import time
-import importlib.util
 
 nodes = 0
 
-piece_value = []
+PHASE_WEIGHTS = (0, 0, 1, 1, 2, 4, 0)
 
-white_pawn_pst = ()
-white_knight_pst = ()
-white_bishop_pst = ()
-white_rook_pst = ()
-white_queen_pst = ()
-white_king_mg_pst = ()
-white_king_eg_pst = ()
+piece_value = (0, 100, 320, 330, 500, 900, 0)
+
+mg_pst = [(0,) * 128 for i in range(23)]
+eg_pst = [(0,) * 128 for i in range(23)]
 
 def load_weights(filepath, depth=6, max_q_depth=8):
-    global piece_value, DEPTH, MAX_Q_DEPTH
-
-    spec = importlib.util.spec_from_file_location(r"I don't even know why it has to be here ¯\_(ツ)_/¯", filepath)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    piece_value = list(mod.piece_value)
+    global DEPTH, MAX_Q_DEPTH
     DEPTH = depth
     MAX_Q_DEPTH = max_q_depth
     transposition_table.clear()
 
-    pst_defs = (
-        (PAWN,   mod.white_pawn_pst),
-        (KNIGHT, mod.white_knight_pst),
-        (BISHOP, mod.white_bishop_pst),
-        (ROOK,   mod.white_rook_pst),
-        (QUEEN,  mod.white_queen_pst),
-        (KING,   mod.white_king_mg_pst),
-    )
-    for ptype, grid_64 in pst_defs:
-        piece_position_scores[WHITE | ptype] = to_0x88_pst(grid_64, flip=False)
-        piece_position_scores[BLACK | ptype] = to_0x88_pst(grid_64, flip=True)
+    with open(filepath, "rb") as f:
+        raw = struct.unpack("<768h", f.read(1536))
 
-    king_eg_position_scores[WHITE | KING] = to_0x88_pst(mod.white_king_eg_pst, flip=False)
-    king_eg_position_scores[BLACK | KING] = to_0x88_pst(mod.white_king_eg_pst, flip=True)
+    for ptype in range(1, 7):
+        mg_64 = raw[(ptype - 1) * 64 : ptype * 64]
+        eg_64 = raw[(5 + ptype) * 64 : (6 + ptype) * 64]
+
+        mg_pst[WHITE | ptype] = to_0x88_pst(mg_64, flip=False)
+        mg_pst[BLACK | ptype] = to_0x88_pst(mg_64, flip=True)
+        eg_pst[WHITE | ptype] = to_0x88_pst(eg_64, flip=False)
+        eg_pst[BLACK | ptype] = to_0x88_pst(eg_64, flip=True)
 
 def to_0x88_pst(pst_64, flip=False):
     pst = [0] * 128
@@ -58,27 +47,6 @@ def to_0x88_pst(pst_64, flip=False):
             r = 7 - r
         pst[(r << 4) | c] = val
     return tuple(pst)
-
-piece_position_scores = [None] * 23
-
-pst_definitions = (
-    (PAWN,   white_pawn_pst),
-    (KNIGHT, white_knight_pst),
-    (BISHOP, white_bishop_pst),
-    (ROOK,   white_rook_pst),
-    (QUEEN,  white_queen_pst),
-    (KING,   white_king_mg_pst),
-)
-
-for ptype, grid_64 in pst_definitions:
-    piece_position_scores[WHITE | ptype] = to_0x88_pst(grid_64, flip=False)
-    piece_position_scores[BLACK | ptype] = to_0x88_pst(grid_64, flip=True)
-
-king_eg_position_scores = [None] * 23
-king_eg_position_scores[WHITE | KING] = to_0x88_pst(white_king_eg_pst, flip=False)
-king_eg_position_scores[BLACK | KING] = to_0x88_pst(white_king_eg_pst, flip=True)
-
-ENDGAME_MATERIAL_THRESHOLD = 2000
 
 CHECKMATE = 1_000_000
 DEPTH = 4
@@ -301,7 +269,7 @@ def move_priority(move):
     if not captured and not promo:
         piece_type = piece_moved & TYPE_MASK
         if piece_type != KING:
-            pst = piece_position_scores[piece_moved]
+            pst = mg_pst[piece_moved]
             score += pst[move_end(move)] - pst[move_start(move)]
         if move_is_castle(move):  # Reward AI for castling
             score += 15
@@ -376,39 +344,22 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
 
 def score_board(gs):
     board = gs["board"]
-    score = 0
-    non_pawn_material = 0
+    mg_score = 0
+    eg_score = 0
+    phase = 0
 
     for sq in gs["white_pieces"]:
         piece = board[sq]
-        piece_type = piece & TYPE_MASK
-        if piece_type != KING:
-            val = piece_value[piece_type]
-            score += val + piece_position_scores[piece][sq]
-            if piece_type != PAWN:
-                non_pawn_material += val
+        mg_score += mg_pst[piece][sq]
+        eg_score += eg_pst[piece][sq]
+        phase += PHASE_WEIGHTS[piece & TYPE_MASK]
 
     for sq in gs["black_pieces"]:
         piece = board[sq]
-        piece_type = piece & TYPE_MASK
-        if piece_type != KING:
-            val = piece_value[piece_type]
-            score -= val + piece_position_scores[piece][sq]
-            if piece_type != PAWN:
-                non_pawn_material += val
+        mg_score -= mg_pst[piece][sq]
+        eg_score -= eg_pst[piece][sq]
+        phase += PHASE_WEIGHTS[piece & TYPE_MASK]
 
-    max_non_pawn = 4 * piece_value[KNIGHT] + 4 * piece_value[BISHOP] + 4 * piece_value[ROOK] + 2 * piece_value[QUEEN]
-    mg_phase = min(non_pawn_material, max_non_pawn) / max(1, max_non_pawn)
-    eg_phase = 1.0 - mg_phase
-
-    wk_score = (
-        mg_phase * piece_position_scores[WHITE | KING][gs["wk_pos"]]
-        + eg_phase * king_eg_position_scores[WHITE | KING][gs["wk_pos"]]
-    )
-    bk_score = (
-        mg_phase * piece_position_scores[BLACK | KING][gs["bk_pos"]]
-        + eg_phase * king_eg_position_scores[BLACK | KING][gs["bk_pos"]]
-    )
-    score += int(wk_score - bk_score)
-
-    return score
+    if phase > 24:
+        phase = 24
+    return (mg_score * phase + eg_score * (24 - phase)) // 24

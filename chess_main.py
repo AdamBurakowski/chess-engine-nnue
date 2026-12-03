@@ -84,7 +84,7 @@ def is_human_ply(ui):
 
 def list_weight_files(folder="weights"):
     os.makedirs(folder, exist_ok=True)
-    return sorted(f for f in os.listdir(folder) if f.endswith(".py"))
+    return sorted(f for f in os.listdir(folder) if f.endswith(".bin"))
 
 def engine_worker(task_q, res_q, cfg):
     chess_engine.load_weights(
@@ -440,7 +440,7 @@ def format_engine_value(ui, side, key):
         files = ui["weight_files"]
         if not files:
             return "NO FILES"
-        name = files[cfg["weight_idx"]][:-3]  # ucina .py
+        name = os.path.splitext(files[cfg["weight_idx"]])[0]
         return name[:15] + ".." if len(name) > 17 else name
     if key == "depth":
         return f"Depth: {cfg['depth']}"

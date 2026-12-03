@@ -3,22 +3,25 @@
 import sys
 import json
 import time
+import os
+import struct
+
+from datetime import datetime
+
 import numpy as np
 import chess_board
 import chess_engine
+
 from chess_board import (
-    EMPTY, PAWN, KING, WHITE, BLACK, TYPE_MASK,
+    EMPTY, PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING,
+    WHITE, BLACK, TYPE_MASK,
     wP, wN, wB, wR, wQ, wK, bP, bN, bB, bR, bQ, bK,
     WKS, BKS, WQS, BQS, is_square_attacked,
 )
 
-import os
-from datetime import datetime
-
-PST_FEAT = 7 * 64
-N_FEAT = PST_FEAT + 5
+N_FEAT = 12 * 64
 BATCH = 8192
-ALPHA = 100
+ALPHA = 200
 CP_SCALE = 400
 K = np.log(10) / CP_SCALE
 QUIET_DIFF = 50
@@ -26,24 +29,29 @@ MIN_DEPTH = 15
 MAX_ITERS = 20
 TOL = 1e-4
 
+# Based on Ronald Friederich's PeSTO's Evaluation Function
+PHASE_WEIGHTS = (0, 0, 1, 1, 2, 4, 0)
+BASE_MG_VALUES = (0, 82, 337, 365, 477, 1025, 0)
+BASE_EG_VALUES = (0, 94, 281, 297, 512, 936, 0)
+
 PIECE_MAP = {
     "P": wP, "N": wN, "B": wB, "R": wR, "Q": wQ, "K": wK,
     "p": bP, "n": bN, "b": bB, "r": bR, "q": bQ, "k": bK,
 }
 
-NAMES = (
-    "white_pawn_pst",
-    "white_knight_pst",
-    "white_bishop_pst",
-    "white_rook_pst",
-    "white_queen_pst",
-    "white_king_mg_pst",
-    "white_king_eg_pst",
-)
-
 def sigmoid(z):
     z = np.clip(z, -40, 40)
     return 1 / (1 + np.exp(-z))
+
+def build_prior_weights():
+    w0 = np.zeros(N_FEAT, dtype=np.float64)
+    for ptype in range(1, 7):
+        w0[(ptype - 1) * 64 : ptype * 64] = BASE_MG_VALUES[ptype]
+        w0[(5 + ptype) * 64 : (6 + ptype) * 64] = BASE_EG_VALUES[ptype]
+
+    pawn_invalid = list(range(0, 8)) + list(range(56, 64)) + list(range(384, 392)) + list(range(440, 448))
+    w0[pawn_invalid] = 0.0
+    return w0
 
 def load_fen(gs, fen):
     parts = fen.split()
@@ -143,43 +151,30 @@ def is_quiet(gs):
 
 def extract(gs, x):
     x.fill(0.0)
-    mat = 0.0
-    npm = 0
     board = gs["board"]
+
+    phase = 0
+    for sq in gs["white_pieces"]:
+        phase += PHASE_WEIGHTS[board[sq] & TYPE_MASK]
+    for sq in gs["black_pieces"]:
+        phase += PHASE_WEIGHTS[board[sq] & TYPE_MASK]
+
+    if phase > 24:
+        phase = 24
+    mg = phase / 24.0
+    eg = 1.0 - mg
 
     for sq in gs["white_pieces"]:
         pt = board[sq] & TYPE_MASK
-        if pt != KING:
-            sq64 = ((sq >> 4) << 3) | (sq & 7)
-            x[(pt - 1) * 64 + sq64] += 1.0
-            x[PST_FEAT + (pt - 1)] += 1
-            v = chess_engine.piece_value[pt]
-            mat += v
-            if pt != PAWN:
-                npm += v
+        sq64 = ((sq >> 4) << 3) | (sq & 7)
+        x[(pt - 1) * 64 + sq64] += mg
+        x[(5 + pt) * 64 + sq64] += eg
 
     for sq in gs["black_pieces"]:
         pt = board[sq] & TYPE_MASK
-        if pt != KING:
-            sq64 = ((7 - (sq >> 4)) << 3) | (sq & 7)
-            x[(pt - 1) * 64 + sq64] -= 1.0
-            x[PST_FEAT + (pt - 1)] -= 1
-            v = chess_engine.piece_value[pt]
-            mat -= v
-            if pt != PAWN:
-                npm += v
-
-    mg = min(npm, 6400) / 6400.0
-    eg = 1.0 - mg
-
-    wk64 = ((gs["wk_pos"] >> 4) << 3) | (gs["wk_pos"] & 7)
-    bk64 = ((7 - (gs["bk_pos"] >> 4)) << 3) | (gs["bk_pos"] & 7)
-
-    x[5 * 64 + wk64] += mg
-    x[5 * 64 + bk64] -= mg
-    x[6 * 64 + wk64] += eg
-    x[6 * 64 + bk64] -= eg
-    return mat
+        sq64 = ((7 - (sq >> 4)) << 3) | (sq & 7)
+        x[(pt - 1) * 64 + sq64] -= mg
+        x[(5 + pt) * 64 + sq64] -= eg
 
 def extract_target(rec):
     evals = rec.get("evals")
@@ -201,22 +196,29 @@ def extract_target(rec):
         return 1 if pv0["mate"] > 0 else 0
     return None
 
-def fit_sigmoid_irls(X, mat, y):
+def fit_sigmoid_irls(X, y, w0):
     n = len(y)
-    w = np.zeros(N_FEAT, dtype=np.float64)
+    w = w0.copy()
     reg = ALPHA * (K ** 2)
     eye = np.eye(N_FEAT, dtype=np.float64)
-    fixed = list(range(0, 8)) + list(range(56, 64)) + [PST_FEAT]
+
+    fixed = (
+        list(range(0, 8))
+        + list(range(56, 64))
+        + list(range(384, 392))
+        + list(range(440, 448))
+    )
 
     for it in range(1, MAX_ITERS + 1):
-        grad = reg * w
+        diff_prior = w - w0
+        grad = reg * diff_prior
         hess = reg * eye.copy()
         total_loss = 0
 
         for start in range(0, n, BATCH):
             end = min(start + BATCH, n)
             Xb = X[start:end].astype(np.float64)
-            z = K * (mat[start:end] + Xb @ w)
+            z = K * (Xb @ w)
             p = sigmoid(z)
             yb = y[start:end]
 
@@ -237,7 +239,7 @@ def fit_sigmoid_irls(X, mat, y):
         w -= step
 
         max_step = np.max(np.abs(step))
-        avg_loss = (total_loss + 0.5 * reg * np.dot(w, w)) / n
+        avg_loss = (total_loss + 0.5 * reg * np.dot(diff_prior, diff_prior)) / n
         print(f"iter={it:2d}  bce_loss={avg_loss:.6f}  max_dw={max_step:.4f} cp")
         if max_step < TOL:
             break
@@ -254,15 +256,33 @@ def parse_limit(s):
         return int(s[:-1]) * 1_000_000
     return int(s)
 
+def save_weights_bin(filepath, weights_768):
+    packed = struct.pack("<768h", *(int(round(v)) for v in weights_768))
+    with open(filepath, "wb") as f:
+        f.write(packed)
+
 def main():
-    path = sys.argv[2] if len(sys.argv) > 2 else "lichess_eval_subset.jsonl"
     limit = parse_limit(sys.argv[1]) if len(sys.argv) > 1 else 100_000
+    path = sys.argv[2] if len(sys.argv) > 2 else "lichess_eval_subset.jsonl"
     tag = f"_{sys.argv[3]}" if len(sys.argv) > 3 else ""
+    init_weights_path = sys.argv[4] if len(sys.argv) > 4 else None
+
+    if init_weights_path:
+        print(f"Loading {init_weights_path}...")
+        chess_engine.load_weights(init_weights_path)
+    else:
+        w0_preview = build_prior_weights()
+        for ptype in range(1, 7):
+            mg_64 = w0_preview[(ptype - 1) * 64 : ptype * 64]
+            eg_64 = w0_preview[(5 + ptype) * 64 : (6 + ptype) * 64]
+            chess_engine.mg_pst[WHITE | ptype] = chess_engine.to_0x88_pst(mg_64, flip=False)
+            chess_engine.mg_pst[BLACK | ptype] = chess_engine.to_0x88_pst(mg_64, flip=True)
+            chess_engine.eg_pst[WHITE | ptype] = chess_engine.to_0x88_pst(eg_64, flip=False)
+            chess_engine.eg_pst[BLACK | ptype] = chess_engine.to_0x88_pst(eg_64, flip=True)
 
     gs = chess_board.create_game_state()
     cap = limit if limit > 0 else 65_536
-    X = np.zeros((cap, N_FEAT), dtype=np.float32)
-    mat_arr = np.zeros(cap, dtype=np.float64)
+    X = np.zeros((cap, N_FEAT), dtype=np.float16)
     y_arr = np.zeros(cap, dtype=np.float64)
 
     scanned = 0
@@ -290,10 +310,9 @@ def main():
             if kept == cap:
                 cap *= 2
                 X.resize((cap, N_FEAT), refcheck=False)
-                mat_arr.resize(cap, refcheck=False)
                 y_arr.resize(cap, refcheck=False)
 
-            mat_arr[kept] = extract(gs, X[kept])
+            extract(gs, X[kept])
             y_arr[kept] = target
             kept += 1
 
@@ -301,54 +320,27 @@ def main():
         sys.exit("Error: 0 quiet positions kept.")
 
     X = X[:kept]
-    mat_arr = mat_arr[:kept]
     y_arr = y_arr[:kept]
 
     print(f"\nFitting sigmoid model on {kept} positions from {path}...")
-    w = fit_sigmoid_irls(X, mat_arr, y_arr)
-
-    tuned_piece_value = list(chess_engine.piece_value)
-
-    for i in range(5):
-        grid = w[i * 64 : (i + 1) * 64]
-        if i == 0:
-            mean_val = float(np.mean(grid[8:56]))
-            grid[8:56] -= mean_val
-        else:
-            mean_val = float(np.mean(grid))
-            grid -= mean_val
-        tuned_piece_value[i + 1] = int(round(tuned_piece_value[i + 1] + w[PST_FEAT + i] + mean_val))
-
-    tuned_piece_value = tuple(tuned_piece_value)
+    w0 = build_prior_weights()
+    w = fit_sigmoid_irls(X, y_arr, w0)
 
     os.makedirs("tuned_weights", exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"weights_{timestamp}_kept{kept}_a{int(ALPHA)}_sig{tag}.py"
-    history_path = os.path.join("tuned_weights", filename)
+    filename = f"pesto_{timestamp}_kept{kept}_a{int(ALPHA)}_sig{tag}.bin"
+    out_path = os.path.join("tuned_weights", filename)
 
-    header = (
-        f"# timestamp={timestamp} kept={kept} "
-        f"ALPHA={ALPHA} CP_SCALE={CP_SCALE} QUIET_DIFF={QUIET_DIFF} MIN_DEPTH={MIN_DEPTH}\n"
-        f"piece_value = {tuned_piece_value}\n\n"
-    )
-
-    lines = [header]
-    for i, name in enumerate(NAMES):
-        grid = w[i * 64 : (i + 1) * 64]
-        lines.append(f"{name} = (")
-        for r in range(8):
-            row = ", ".join(f"{int(round(grid[r * 8 + c])):4d}" for c in range(8))
-            lines.append(f"    {row},")
-        lines.append(")\n")
-
-    out_text = "\n".join(lines)
-
-    with open(history_path, "w", encoding="utf-8") as out:
-        out.write(out_text)
+    save_weights_bin(out_path, w)
 
     print(f"\nDone in {time.perf_counter() - t0:.1f}s (kept={kept})")
-    print(f"Saved history to: {history_path}\n")
-    print(out_text)
+    print(f"Saved weights to: {out_path}\n")
+
+    names = ("MG Pawn", "MG Knight", "MG Bishop", "MG Rook", "MG Queen", "MG King",
+             "EG Pawn", "EG Knight", "EG Bishop", "EG Rook", "EG Queen", "EG King")
+    for idx, name in enumerate(names):
+        grid = np.rint(w[idx * 64 : (idx + 1) * 64]).astype(int).reshape(8, 8)
+        print(f"{name}:\n{grid}\n")
 
 if __name__ == "__main__":
     main()
