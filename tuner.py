@@ -21,7 +21,7 @@ from chess_board import (
 
 N_FEAT = 12 * 64
 BATCH = 8192
-ALPHA = 200
+ALPHA = 400
 CP_SCALE = 400
 K = np.log(10) / CP_SCALE
 QUIET_DIFF = 50
@@ -38,6 +38,8 @@ PIECE_MAP = {
     "P": wP, "N": wN, "B": wB, "R": wR, "Q": wQ, "K": wK,
     "p": bP, "n": bN, "b": bB, "r": bR, "q": bQ, "k": bK,
 }
+
+PAD_IDX = 384
 
 def sigmoid(z):
     z = np.clip(z, -40, 40)
@@ -95,6 +97,8 @@ def load_fen(gs, fen):
 
     if wk_pos == -1 or bk_pos == -1:
         return False
+    if len(white_pieces) + len(black_pieces) > 32:
+        return False
 
     gs["board"] = board
     gs["wk_pos"] = wk_pos
@@ -149,32 +153,31 @@ def is_quiet(gs):
     q = chess_engine.quiescence(gs, -chess_engine.CHECKMATE, chess_engine.CHECKMATE, sign)
     return abs(q - static) <= QUIET_DIFF
 
-def extract(gs, x):
-    x.fill(0.0)
+def extract(gs, idx_row, sign_row):
+    idx_row.fill(PAD_IDX)
+    sign_row.fill(0)
     board = gs["board"]
 
     phase = 0
-    for sq in gs["white_pieces"]:
-        phase += PHASE_WEIGHTS[board[sq] & TYPE_MASK]
-    for sq in gs["black_pieces"]:
-        phase += PHASE_WEIGHTS[board[sq] & TYPE_MASK]
-
-    if phase > 24:
-        phase = 24
-    mg = phase / 24.0
-    eg = 1.0 - mg
+    k = 0
 
     for sq in gs["white_pieces"]:
         pt = board[sq] & TYPE_MASK
+        phase += PHASE_WEIGHTS[pt]
         sq64 = ((sq >> 4) << 3) | (sq & 7)
-        x[(pt - 1) * 64 + sq64] += mg
-        x[(5 + pt) * 64 + sq64] += eg
+        idx_row[k] = (pt - 1) * 64 + sq64
+        sign_row[k] = 1
+        k += 1
 
     for sq in gs["black_pieces"]:
         pt = board[sq] & TYPE_MASK
+        phase += PHASE_WEIGHTS[pt]
         sq64 = ((7 - (sq >> 4)) << 3) | (sq & 7)
-        x[(pt - 1) * 64 + sq64] -= mg
-        x[(5 + pt) * 64 + sq64] -= eg
+        idx_row[k] = (pt - 1) * 64 + sq64
+        sign_row[k] = -1
+        k += 1
+
+    return min(phase, 24)
 
 def extract_target(rec):
     evals = rec.get("evals")
@@ -196,7 +199,7 @@ def extract_target(rec):
         return 1 if pv0["mate"] > 0 else 0
     return None
 
-def fit_sigmoid_irls(X, y, w0):
+def fit_sigmoid_irls(X_idx, X_sign, X_phase, y, w0):
     n = len(y)
     w = w0.copy()
     reg = ALPHA * (K ** 2)
@@ -209,16 +212,33 @@ def fit_sigmoid_irls(X, y, w0):
         + list(range(440, 448))
     )
 
+    Xb_buf = np.zeros((BATCH, N_FEAT + 1), dtype=np.float64)
+
     for it in range(1, MAX_ITERS + 1):
         diff_prior = w - w0
         grad = reg * diff_prior
         hess = reg * eye.copy()
-        total_loss = 0
+        total_loss = 0.0
 
         for start in range(0, n, BATCH):
             end = min(start + BATCH, n)
-            Xb = X[start:end].astype(np.float64)
-            z = K * (Xb @ w)
+            bsz = end - start
+            rows = np.arange(bsz)[:, None]
+
+            Xb = Xb_buf[:bsz]
+            Xb.fill(0.0)
+
+            mg = X_phase[start:end, None] / 24.0
+            eg = 1.0 - mg
+            signs = X_sign[start:end]
+            idx = X_idx[start:end]
+
+            np.add.at(Xb, (rows, idx), signs * mg)
+            np.add.at(Xb, (rows, idx + 384), signs * eg)
+
+            Xb_valid = Xb[:, :N_FEAT]
+
+            z = K * (Xb_valid @ w)
             p = sigmoid(z)
             yb = y[start:end]
 
@@ -227,8 +247,8 @@ def fit_sigmoid_irls(X, y, w0):
 
             diff = p - yb
             weight = p * (1 - p)
-            grad += K * (Xb.T @ diff)
-            hess += (K ** 2) * (Xb.T @ (weight[:, None] * Xb))
+            grad += K * (Xb_valid.T @ diff)
+            hess += (K ** 2) * (Xb_valid.T @ (weight[:, None] * Xb_valid))
 
         grad[fixed] = 0
         hess[fixed, :] = 0
@@ -282,8 +302,11 @@ def main():
 
     gs = chess_board.create_game_state()
     cap = limit if limit > 0 else 65_536
-    X = np.zeros((cap, N_FEAT), dtype=np.float16)
-    y_arr = np.zeros(cap, dtype=np.float64)
+
+    X_idx = np.full((cap, 32), PAD_IDX, dtype=np.uint16)
+    X_sign = np.zeros((cap, 32), dtype=np.int8)
+    X_phase = np.zeros(cap, dtype=np.uint8)
+    y_arr = np.zeros(cap, dtype=np.float32)
 
     scanned = 0
     kept = 0
@@ -309,22 +332,29 @@ def main():
 
             if kept == cap:
                 cap *= 2
-                X.resize((cap, N_FEAT), refcheck=False)
+                X_idx.resize((cap, 32), refcheck=False)
+                X_sign.resize((cap, 32), refcheck=False)
+                X_phase.resize(cap, refcheck=False)
                 y_arr.resize(cap, refcheck=False)
 
-            extract(gs, X[kept])
+            X_phase[kept] = extract(gs, X_idx[kept], X_sign[kept])
             y_arr[kept] = target
             kept += 1
 
     if kept == 0:
         sys.exit("Error: 0 quiet positions kept.")
 
-    X = X[:kept]
     y_arr = y_arr[:kept]
 
     print(f"\nFitting sigmoid model on {kept} positions from {path}...")
+
+    X_idx = X_idx[:kept]
+    X_sign = X_sign[:kept]
+    X_phase = X_phase[:kept]
+    y_arr = y_arr[:kept]
+
     w0 = build_prior_weights()
-    w = fit_sigmoid_irls(X, y_arr, w0)
+    w = fit_sigmoid_irls(X_idx, X_sign, X_phase, y_arr, w0)
 
     os.makedirs("tuned_weights", exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
