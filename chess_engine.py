@@ -11,7 +11,9 @@ from chess_board import (
     move_promo, move_is_castle, is_square_attacked,
     gen_pseudo_legal_moves, get_search_key, make_move, undo_move,
 )
+from opening_book import pick_book_move
 
+USE_BOOK = True
 nodes = 0
 
 PHASE_WEIGHTS = (0, 0, 1, 1, 2, 4, 0)
@@ -120,13 +122,22 @@ def pick_next_move(moves, scores, start_idx):
     scores[start_idx], scores[best_idx] = scores[best_idx], scores[start_idx]
     return moves[start_idx]
 
-def find_best_move(gs, legal_moves=None, return_queue=None):
+def find_best_move(gs, legal_moves=None, return_queue=None, use_book=None):
     global next_move, nodes, current_root_depth
     nodes = 0
 
     root_moves = list(legal_moves) if legal_moves is not None else gen_pseudo_legal_moves(gs)
     if not root_moves:
         return None
+
+    book_enabled = USE_BOOK if use_book is None else use_book
+    if book_enabled:
+        book_move = pick_book_move(gs, root_moves)
+        if book_move is not None:
+            next_move = book_move
+            if return_queue is not None:
+                return_queue.put(next_move)
+            return next_move
 
     next_move = root_moves[0]
     start = time.perf_counter()
@@ -246,7 +257,8 @@ def negamax(
     else:
         flag = EXACT
 
-    store_tt_entry(position_key, depth, max_score, flag, best_move, ply)
+    if gs["half_move_clock"] < 90:
+        store_tt_entry(position_key, depth, max_score, flag, best_move, ply)
     return max_score
 
 def move_priority(move):

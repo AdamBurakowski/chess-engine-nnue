@@ -142,14 +142,8 @@ def compute_zobrist_hash(gs):
 def get_position_key(gs):
     return gs["zobrist_hash"]
 
-
 def get_search_key(gs):
-    return (
-        gs["zobrist_hash"],
-        gs["repetition_signature"],
-        min(gs["half_move_clock"], 100),
-    )
-
+    return gs["zobrist_hash"],
 
 def is_threefold_repetition(gs):
     return gs["repetition_counts"].get(gs["zobrist_hash"], 0) >= 3
