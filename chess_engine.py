@@ -6,7 +6,7 @@ from chess_board import (
     WHITE, BLACK, wP, bP, TYPE_MASK,
     move_start, move_end, move_piece, move_captured,
     move_promo, move_is_castle, is_square_attacked,
-    gen_pseudo_legal_moves, get_search_key, make_move, undo_move,
+    gen_pseudo_legal_moves, make_move, undo_move,
 )
 import time
 
@@ -243,11 +243,16 @@ def negamax(
     if (ply > 0 and gs["repetition_counts"].get(gs["zobrist_hash"], 0) >= 2) or gs["half_move_clock"] >= 100:
         return 0
 
-    position_key = get_search_key(gs)
+    position_key = gs["zobrist_hash"]
     tt_entry = transposition_table.get(position_key)
     tt_move = tt_entry["best_move"] if tt_entry is not None else None
 
-    if tt_entry is not None and ply > 0 and tt_entry["depth"] >= depth:
+    if (
+        tt_entry is not None
+        and ply > 0
+        and tt_entry["depth"] >= depth
+        and gs["half_move_clock"] < 90
+    ):
         tt_score = score_from_tt(tt_entry["score"], ply)
 
         if tt_entry["flag"] == EXACT:
@@ -320,7 +325,8 @@ def negamax(
     else:
         flag = EXACT
 
-    store_tt_entry(position_key, depth, max_score, flag, best_move, ply)
+    if gs["half_move_clock"] < 90:
+        store_tt_entry(position_key, depth, max_score, flag, best_move, ply)
     return max_score
 
 def move_priority(move):

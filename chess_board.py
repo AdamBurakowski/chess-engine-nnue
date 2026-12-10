@@ -35,23 +35,29 @@ WQS = 4  # 0100
 BQS = 8  # 1000
 CASTLING_RIGHTS = WKS | BKS | WQS | BQS
 
-def repetition_token(position_hash, count):
-    """
-    Deterministic 64-bit token for a position occurring once or twice.
 
-    Counts above two are deliberately treated as two, matching the
-    previous min(count, 2) implementation.
-    """
-    x = (position_hash ^ (count * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
+def is_insufficient_material(gs):
+    total = len(gs["white_pieces"]) + len(gs["black_pieces"])
+    if total > 4:
+        return False
+    if total == 2:
+        return True
 
-    x ^= x >> 30
-    x = (x * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-    x ^= x >> 27
-    x = (x * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
-    x ^= x >> 31
+    board = gs["board"]
+    minors = []
+    for sq in gs["white_pieces"] | gs["black_pieces"]:
+        ptype = board[sq] & TYPE_MASK
+        if ptype in (PAWN, ROOK, QUEEN):
+            return False
+        if ptype in (BISHOP, KNIGHT):
+            minors.append((ptype, sq))
 
-    return x
-
+    if len(minors) == 1:
+        return True
+    if len(minors) == 2 and minors[0][0] == BISHOP and minors[1][0] == BISHOP:
+        sq1, sq2 = minors[0][1], minors[1][1]
+        return (((sq1 >> 4) + (sq1 & 7)) & 1) == (((sq2 >> 4) + (sq2 & 7)) & 1)
+    return False
 
 def create_game_state():
     board = [
@@ -95,7 +101,6 @@ def create_game_state():
         "zobrist_hash": 0,
         "position_history": [],
         "repetition_counts": {},
-        "repetition_signature": 0,
     }
 
     # Zobrist Hash
@@ -103,9 +108,7 @@ def create_game_state():
     gs["zobrist_hash"] = zobrist_hash
     gs["position_history"] = [zobrist_hash]
     gs["repetition_counts"] = {zobrist_hash: 1}
-    gs["repetition_signature"] = repetition_token(zobrist_hash, 1)
     return gs
-
 
 def verify_zobrist_hash(gs):
     calculated = compute_zobrist_hash(gs)
@@ -116,7 +119,6 @@ def verify_zobrist_hash(gs):
             f"stored={gs['zobrist_hash']:#018x}, "
             f"calculated={calculated:#018x}"
         )
-
 
 def compute_zobrist_hash(gs):
     """
@@ -138,36 +140,11 @@ def compute_zobrist_hash(gs):
         h ^= ZOBRIST_EP[gs["en_passant_possible"] & 7]
     return h
 
-
-def get_position_key(gs):
-    return gs["zobrist_hash"]
-
-
-def get_search_key(gs):
-    return (
-        gs["zobrist_hash"],
-        gs["repetition_signature"],
-        min(gs["half_move_clock"], 100),
-    )
-
-
 def is_threefold_repetition(gs):
     return gs["repetition_counts"].get(gs["zobrist_hash"], 0) >= 3
 
-
 def update_repetition_history(gs, position_hash):
-    rep_counts = gs["repetition_counts"]
-    old_count = rep_counts.get(position_hash, 0)
-    new_count = old_count + 1
-    if old_count:
-        gs["repetition_signature"] ^= repetition_token(
-            position_hash, min(old_count, 2)
-        )
-    gs["repetition_signature"] ^= repetition_token(
-        position_hash, min(new_count, 2)
-    )
-    rep_counts[position_hash] = new_count
-
+    gs["repetition_counts"][position_hash] = gs["repetition_counts"].get(position_hash, 0) + 1
 
 def get_game_outcome(gs):
     if gs["checkmate"]:
@@ -178,6 +155,8 @@ def get_game_outcome(gs):
         return "Draw by threefold repetition"
     if gs["half_move_clock"] >= 100:
         return "Draw by fifty-move rule"
+    if is_insufficient_material(gs):
+        return "Draw by insufficient material"
     return None
 
 
@@ -185,13 +164,11 @@ def make_move(gs, move):
     board = gs["board"]
     gs["state_log"].append((
         gs["zobrist_hash"],
-        gs["repetition_signature"],
         gs["half_move_clock"],
     ))
 
     old_castling_rights = gs["castling_rights"]
     old_enpassant = gs["en_passant_possible"]
-    old_white_move = gs["white_move"]
 
     start_sq = move & 0x7F
     end_sq = (move >> 7) & 0x7F
@@ -201,34 +178,33 @@ def make_move(gs, move):
     is_ep = (move >> 27) & 1
     is_castle = (move >> 28) & 1
 
-    changed_squares = {start_sq, end_sq}
-
-    if is_ep:
-        changed_squares.add((start_sq & 0x70) | (end_sq & 7))
-
-    if is_castle:
-        if end_sq - start_sq == 2:
-            changed_squares.add(end_sq + 1)
-            changed_squares.add(end_sq - 1)
-        else:
-            changed_squares.add(end_sq - 2)
-            changed_squares.add(end_sq + 1)
-
-    old_square_contents = {
-        square: board[square] for square in changed_squares
-    }
+    zobrist = gs["zobrist_hash"]
+    zobrist ^= ZOBRIST_CASTLING[old_castling_rights]
+    if old_enpassant != -1:
+        zobrist ^= ZOBRIST_EP[old_enpassant & 7]
 
     # MOVE LOGIC
+    final_piece = ((piece_moved & COLOR_MASK) | promo) if promo else piece_moved
     board[start_sq] = EMPTY
-    board[end_sq] = piece_moved
+    board[end_sq] = final_piece
+
+    zobrist ^= ZOBRIST_PIECES[piece_moved][start_sq]
+    zobrist ^= ZOBRIST_PIECES[final_piece][end_sq]
 
     moving_pieces = gs["white_pieces"] if piece_moved & WHITE else gs["black_pieces"]
     moving_pieces.remove(start_sq)
     moving_pieces.add(end_sq)
 
-    if piece_captured and not is_ep:
+    if piece_captured:
         captured_pieces = gs["white_pieces"] if piece_captured & WHITE else gs["black_pieces"]
-        captured_pieces.remove(end_sq)
+        if is_ep:
+            ep_cp_sq = (start_sq & 0x70) | (end_sq & 7)
+            board[ep_cp_sq] = EMPTY
+            captured_pieces.remove(ep_cp_sq)
+            zobrist ^= ZOBRIST_PIECES[piece_captured][ep_cp_sq]
+        else:
+            captured_pieces.remove(end_sq)
+            zobrist ^= ZOBRIST_PIECES[piece_captured][end_sq]
 
     gs["move_log"].append(move)
 
@@ -238,25 +214,16 @@ def make_move(gs, move):
         gs["half_move_clock"] += 1
 
     gs["white_move"] = not gs["white_move"]
+    zobrist ^= ZOBRIST_SIDE
 
     if piece_moved == wK:
         gs["wk_pos"] = end_sq
     elif piece_moved == bK:
         gs["bk_pos"] = end_sq
 
-    if promo:
-        board[end_sq] = (piece_moved & COLOR_MASK) | promo
-
-    # En passant
-    if is_ep:
-        ep_cp_sq = (start_sq & 0x70) | (end_sq & 7)
-        board[ep_cp_sq] = EMPTY
-        captured_pieces = gs["white_pieces"] if piece_captured & WHITE else gs["black_pieces"]
-        captured_pieces.remove(ep_cp_sq)
-
-    # Update en passant target
     if (piece_moved & TYPE_MASK) == PAWN and abs(start_sq - end_sq) == 32:
         gs["en_passant_possible"] = (start_sq + end_sq) >> 1
+        zobrist ^= ZOBRIST_EP[gs["en_passant_possible"] & 7]
     else:
         gs["en_passant_possible"] = -1
 
@@ -270,32 +237,16 @@ def make_move(gs, move):
             # Queenside
             rook_start, rook_end = end_sq - 2, end_sq + 1
 
+        rook = board[rook_start]
         board[rook_end] = board[rook_start]
         board[rook_start] = EMPTY
         moving_pieces.remove(rook_start)
         moving_pieces.add(rook_end)
+        zobrist ^= ZOBRIST_PIECES[rook][rook_start] ^ ZOBRIST_PIECES[rook][rook_end]
 
-    # Update castling rights
     update_castling_rights(gs, move)
     gs["castling_rights_log"].append(gs["castling_rights"])
-
-    # ZOBRIST HASH UPDATE
-    zobrist = gs["zobrist_hash"]
-    zobrist ^= ZOBRIST_CASTLING[old_castling_rights]
-    if old_enpassant != -1:
-        zobrist ^= ZOBRIST_EP[old_enpassant & 7]
-    if not old_white_move:
-        zobrist ^= ZOBRIST_SIDE
-
-    for sq, old_piece in old_square_contents.items():
-        zobrist ^= ZOBRIST_PIECES[old_piece][sq]
-        zobrist ^= ZOBRIST_PIECES[board[sq]][sq]
-
     zobrist ^= ZOBRIST_CASTLING[gs["castling_rights"]]
-    if gs["en_passant_possible"] != -1:
-        zobrist ^= ZOBRIST_EP[gs["en_passant_possible"] & 7]
-    if not gs["white_move"]:
-        zobrist ^= ZOBRIST_SIDE
 
     gs["zobrist_hash"] = zobrist
     gs["position_history"].append(zobrist)
@@ -349,12 +300,11 @@ def update_castling_rights(gs, move):
         elif end_sq == 0x07:
             gs["castling_rights"] &= ~BKS
 
-
 def undo_move(gs):
     if gs["move_log"]:
         board = gs["board"]
         move = gs["move_log"].pop()
-        prev_hash, prev_rep_sig, prev_half_move = gs["state_log"].pop()
+        prev_hash, prev_half_move = gs["state_log"].pop()
         current_hash = gs["zobrist_hash"]
         rep_counts = gs["repetition_counts"]
         count = rep_counts[current_hash]
@@ -420,7 +370,6 @@ def undo_move(gs):
             moving_pieces.add(rook_end)
 
         gs["zobrist_hash"] = prev_hash
-        gs["repetition_signature"] = prev_rep_sig
 
     gs["checkmate"] = False
     gs["stalemate"] = False
