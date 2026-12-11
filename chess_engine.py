@@ -6,7 +6,7 @@ from chess_board import (
     WHITE, BLACK, wP, bP, TYPE_MASK,
     move_start, move_end, move_piece, move_captured,
     move_promo, move_is_castle, is_square_attacked,
-    gen_pseudo_legal_moves, make_move, undo_move,
+    gen_pseudo_legal_moves, gen_tactical_moves,  make_move, undo_move,
 )
 import time
 
@@ -92,15 +92,6 @@ white_king_eg_pst = (
     -50, -30, -30, -30, -30, -30, -30, -50,
 )
 
-def to_0x88_pst(pst_64, flip=False):
-    pst = [0] * 128
-    for sq64, val in enumerate(pst_64):
-        r, c = divmod(sq64, 8)
-        if flip:
-            r = 7 - r
-        pst[(r << 4) | c] = val
-    return tuple(pst)
-
 piece_position_scores = [None] * 23
 
 pst_definitions = (
@@ -113,12 +104,12 @@ pst_definitions = (
 )
 
 for ptype, grid_64 in pst_definitions:
-    piece_position_scores[WHITE | ptype] = to_0x88_pst(grid_64, flip=False)
-    piece_position_scores[BLACK | ptype] = to_0x88_pst(grid_64, flip=True)
+    piece_position_scores[WHITE | ptype] = grid_64
+    piece_position_scores[BLACK | ptype] = tuple(grid_64[sq ^ 56] for sq in range(64))
 
 king_eg_position_scores = [None] * 23
-king_eg_position_scores[WHITE | KING] = to_0x88_pst(white_king_eg_pst, flip=False)
-king_eg_position_scores[BLACK | KING] = to_0x88_pst(white_king_eg_pst, flip=True)
+king_eg_position_scores[WHITE | KING] = white_king_eg_pst
+king_eg_position_scores[BLACK | KING] = tuple(white_king_eg_pst[sq ^ 56] for sq in range(64))
 
 ENDGAME_MATERIAL_THRESHOLD = 2000
 
@@ -314,7 +305,7 @@ def negamax(
     if legal_moves_searched == 0:
         king_sq = gs["wk_pos"] if gs["white_move"] else gs["bk_pos"]
         enemy_color = BLACK if gs["white_move"] else WHITE
-        if is_square_attacked(gs["board"], king_sq, enemy_color):
+        if is_square_attacked(gs, king_sq, enemy_color):
             return -(CHECKMATE - ply)
         return 0
 
@@ -365,11 +356,10 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
 
     king_sq = gs["wk_pos"] if gs["white_move"] else gs["bk_pos"]
     enemy_color = BLACK if gs["white_move"] else WHITE
-    in_check = is_square_attacked(gs["board"], king_sq, enemy_color)
+    in_check = is_square_attacked(gs, king_sq, enemy_color)
 
     if not in_check:
         stand_pat = color_multiplier * score_board(gs)
-
         if stand_pat >= beta:
             return beta
         if stand_pat > alpha:
@@ -377,10 +367,7 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
         if q_depth >= MAX_Q_DEPTH:
             return stand_pat
 
-        moves = [
-            m for m in gen_pseudo_legal_moves(gs)
-            if move_captured(m) or move_promo(m)
-        ]
+        moves = gen_tactical_moves(gs)
     else:
         # Must search evasions when in check to avoid missing checkmate at MAX_Q_DEPTH
         moves = gen_pseudo_legal_moves(gs)
@@ -423,26 +410,34 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
     return alpha
 
 def score_board(gs):
-    board = gs["board"]
+    bitboards = gs["bitboards"]
     score = 0
     non_pawn_material = 0
 
-    for sq in gs["white_pieces"]:
-        piece = board[sq]
-        piece_type = piece & TYPE_MASK
-        if piece_type != KING:
-            val = piece_value[piece_type]
-            score += val + piece_position_scores[piece][sq]
-            if piece_type != PAWN:
+    for ptype in (PAWN, KNIGHT, BISHOP, ROOK, QUEEN):
+        val = piece_value[ptype]
+        is_non_pawn = ptype != PAWN
+
+        w_piece = WHITE | ptype
+        w_pst = piece_position_scores[w_piece]
+        bb = bitboards[w_piece]
+        while bb:
+            lsb = bb & -bb
+            sq = lsb.bit_length() - 1
+            bb ^= lsb
+            score += val + w_pst[sq]
+            if is_non_pawn:
                 non_pawn_material += val
 
-    for sq in gs["black_pieces"]:
-        piece = board[sq]
-        piece_type = piece & TYPE_MASK
-        if piece_type != KING:
-            val = piece_value[piece_type]
-            score -= val + piece_position_scores[piece][sq]
-            if piece_type != PAWN:
+        b_piece = BLACK | ptype
+        b_pst = piece_position_scores[b_piece]
+        bb = bitboards[b_piece]
+        while bb:
+            lsb = bb & -bb
+            sq = lsb.bit_length() - 1
+            bb ^= lsb
+            score -= val + b_pst[sq]
+            if is_non_pawn:
                 non_pawn_material += val
 
     mg_phase = min(non_pawn_material, 6400) / 6400.0

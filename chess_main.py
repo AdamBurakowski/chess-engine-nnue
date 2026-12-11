@@ -66,13 +66,13 @@ def load_fonts(p):
     }
 
 def sq_to_xy(sq):
-    return (sq & 7) * TILE_SIZE, (sq >> 4) * TILE_SIZE
+    return (sq & 7) * TILE_SIZE, (sq >> 3) * TILE_SIZE
 
 def xy_to_sq(pos):
     col = pos[0] // TILE_SIZE
     row = pos[1] // TILE_SIZE
     if 0 <= col < 8 and 0 <= row < 8:
-        return (row << 4) | col
+        return (row << 3) | col
     return None
 
 def is_human_ply(ui):
@@ -223,7 +223,7 @@ def handle_event(p, screen, clock, sprites, fonts, ui, event):
 def is_valid_arrow(src, dst):
     if src is None or dst is None or src == dst:
         return False
-    dr = abs((dst >> 4) - (src >> 4))
+    dr = abs((dst >> 3) - (src >> 3))
     dc = abs((dst & 7) - (src & 7))
     is_slider = (dr == 0) or (dc == 0) or (dr == dc)
     is_knight = (dr, dc) in ((1, 2), (2, 1))
@@ -376,7 +376,7 @@ def draw_tiles(p, surface):
 
 def draw_pieces(surface, board, sprites, exclude_sq=None):
     for row in range(8):
-        rank_offset = row << 4
+        rank_offset = row << 3
         for col in range(8):
             sq = rank_offset | col
             if sq == exclude_sq:
@@ -461,7 +461,7 @@ def draw_arrow_segment(p, surface, start, end, color, is_head):
 def draw_single_arrow(p, surface, src, dst, color):
     sx, sy = sq_center(src)
     ex, ey = sq_center(dst)
-    dr = (dst >> 4) - (src >> 4)
+    dr = (dst >> 3) - (src >> 3)
     dc = (dst & 7) - (src & 7)
 
     start_trim = TILE_SIZE * 0.22
@@ -592,7 +592,7 @@ def draw_move_hints(p, screen, ui):
 def promo_rects(p, move):
     step = 1 if (move_piece(move) & WHITE) else -1
     dst = move_end(move)
-    end_row, end_col = dst >> 4, dst & 7
+    end_row, end_col = dst >> 3, dst & 7
     return [
         (piece, p.Rect(end_col * TILE_SIZE, (end_row + i * step) * TILE_SIZE, TILE_SIZE, TILE_SIZE))
         for i, piece in enumerate(PROMOTION_CHOICES)
