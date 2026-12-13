@@ -10,7 +10,7 @@ from chess_board import (
     BISHOP, BLACK, COLOR_MASK, EMPTY, KING, KNIGHT, QUEEN, ROOK, WHITE,
     bB, bK, bN, bP, bQ, bR,
     create_game_state, gen_legal_moves, get_game_outcome, make_move, undo_move,
-    move_end, move_is_ep, move_piece, move_promo, move_start, move_to_san,
+    move_end, move_is_ep, move_promo, move_start, move_to_san,
     wB, wK, wN, wP, wQ, wR,
 )
 import chess_engine
@@ -127,8 +127,9 @@ def select_sq(ui, sq):
         deselect_sq(ui)
         return
 
-    ally_mask = WHITE if ui["gs"]["white_move"] else BLACK
-    if ui["gs"]["board"][sq] & ally_mask:
+    piece = ui["gs"]["board"][sq]
+    ally_color = WHITE if ui["gs"]["white_move"] else BLACK
+    if piece != EMPTY and (piece & COLOR_MASK) == ally_color:
         ui["selected_sq"] = sq
         ui["selected_moves"] = [m for m in ui["legal_moves"] if move_start(m) == sq]
     else:
@@ -136,13 +137,14 @@ def select_sq(ui, sq):
 
 def exec_ply(p, screen, clock, sprites, fonts, ui, move, animate=True):
     gs = ui["gs"]
+    piece_moved = gs["board"][move_start(move)]
     san = move_to_san(gs, move, ui["legal_moves"])
     snapshot = render_board_snapshot(p, gs["board"], sprites, exclude_sq=move_start(move), highlight_move=move) if animate else None
     make_move(gs, move)
     gs["san_log"].append(san)
 
     if animate:
-        play_move_animation(p, screen, clock, sprites, fonts, ui, move, snapshot)
+        play_move_animation(p, screen, clock, sprites, fonts, ui, move, piece_moved, snapshot)
 
     ui["legal_moves"] = gen_legal_moves(gs)
     deselect_sq(ui)
@@ -169,7 +171,8 @@ def undo_ply(fonts, ui):
     if not ui["gs"]["move_log"]:
         return
 
-    kill_engine(ui, restart=True)
+    has_ai = not (ui["human_white"] and ui["human_black"])
+    kill_engine(ui, restart=has_ai)
     undo_move(ui["gs"])
     ui["gs"]["san_log"].pop()
     ui["legal_moves"] = gen_legal_moves(ui["gs"])
@@ -277,7 +280,7 @@ def on_lmb(p, screen, clock, sprites, fonts, ui, pos):
     clear_annotations(ui)
 
     if ui["pending_promo"] is not None:
-        choice = pick_promo_choice(p, pos, ui["pending_promo"])
+        choice = pick_promo_choice(p, pos, ui["pending_promo"], ui["gs"]["board"])
         if choice is not None:
             src = move_start(ui["pending_promo"])
             dst = move_end(ui["pending_promo"])
@@ -287,7 +290,7 @@ def on_lmb(p, screen, clock, sprites, fonts, ui, pos):
                     break
         return
 
-    if get_game_outcome(ui["gs"]) is not None or not is_human_ply(ui):
+    if get_game_outcome(ui["gs"], ui["legal_moves"]) is not None or not is_human_ply(ui):
         return
 
     clicked_sq = xy_to_sq(pos)
@@ -341,7 +344,7 @@ def clear_annotations(ui):
     ui["rmb_start_sq"] = None
 
 def poll_engine(p, screen, clock, sprites, fonts, ui):
-    if ui["menu_open"] or get_game_outcome(ui["gs"]) is not None or is_human_ply(ui) or ui["engine_paused"]:
+    if ui["menu_open"] or get_game_outcome(ui["gs"], ui["legal_moves"]) is not None or is_human_ply(ui) or ui["engine_paused"]:
         return
 
     if ui["engine_process"] is None or not ui["engine_process"].is_alive():
@@ -393,10 +396,10 @@ def render_board_snapshot(p, board, sprites, exclude_sq=None, highlight_move=Non
     draw_pieces(snapshot, board, sprites, exclude_sq=exclude_sq)
     return snapshot
 
-def play_move_animation(p, screen, clock, sprites, fonts, ui, move, snapshot):
+def play_move_animation(p, screen, clock, sprites, fonts, ui, move, piece_moved, snapshot):
     sx, sy = sq_to_xy(move_start(move))
     ex, ey = sq_to_xy(move_end(move))
-    sprite = sprites[move_piece(move)]
+    sprite = sprites[piece_moved]
 
     t0 = time.perf_counter()
     while True:
@@ -589,8 +592,8 @@ def draw_move_hints(p, screen, ui):
 
     screen.blit(overlay, (0, 0))
 
-def promo_rects(p, move):
-    step = 1 if (move_piece(move) & WHITE) else -1
+def promo_rects(p, move, board):
+    step = 1 if (board[move_start(move)] & COLOR_MASK) == WHITE else -1
     dst = move_end(move)
     end_row, end_col = dst >> 3, dst & 7
     return [
@@ -598,27 +601,27 @@ def promo_rects(p, move):
         for i, piece in enumerate(PROMOTION_CHOICES)
     ]
 
-def pick_promo_choice(p, pos, move):
-    for piece, rect in promo_rects(p, move):
+def pick_promo_choice(p, pos, move, board):
+    for piece, rect in promo_rects(p, move, board):
         if rect.collidepoint(pos):
             return piece
     return None
 
-def draw_promo_overlay(p, screen, sprites, move):
+def draw_promo_overlay(p, screen, sprites, move, board):
     dim = p.Surface((BOARD_SIZE, BOARD_SIZE), p.SRCALPHA)
     dim.fill((0, 0, 0, 120))
     screen.blit(dim, (0, 0))
 
-    side = move_piece(move) & COLOR_MASK
+    side = board[move_start(move)] & COLOR_MASK
     cursor = p.mouse.get_pos()
 
-    for piece, rect in promo_rects(p, move):
+    for piece, rect in promo_rects(p, move, board):
         hovered = rect.collidepoint(cursor)
         fill = (92, 145, 112) if hovered else (240, 240, 245)
         border = (190, 235, 198) if hovered else (54, 59, 69)
         p.draw.rect(screen, fill, rect)
         p.draw.rect(screen, border, rect, 3)
-        screen.blit(sprites[side | piece], rect)
+        screen.blit(sprites[(piece << 1) | side], rect)
 
 def draw_toggle_btn(p, screen, font, bounds, caption, active):
     rect = p.Rect(bounds)
@@ -739,11 +742,11 @@ def render_frame(p, screen, sprites, fonts, ui):
             screen.blit(sprites[piece], (mx - TILE_SIZE // 2, my - TILE_SIZE // 2))
 
     if ui["pending_promo"] is not None:
-        draw_promo_overlay(p, screen, sprites, ui["pending_promo"])
+        draw_promo_overlay(p, screen, sprites, ui["pending_promo"], ui["gs"]["board"])
     if ui["menu_open"]:
         draw_menu_overlay(p, screen, sprites, fonts, ui)
 
-    outcome = get_game_outcome(ui["gs"])
+    outcome = get_game_outcome(ui["gs"], ui["legal_moves"])
     if outcome is not None:
         draw_outcome_banner(p, screen, fonts["banner"], outcome)
 

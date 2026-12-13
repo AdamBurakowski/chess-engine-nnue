@@ -3,8 +3,8 @@
 # Robot doing robot things
 from chess_board import (
     PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING,
-    WHITE, BLACK, wP, bP, TYPE_MASK,
-    move_start, move_end, move_piece, move_captured,
+    WHITE, BLACK, wP, bP, wK, bK,
+    move_start, move_end, move_is_ep, move_captured,
     move_promo, move_is_castle, is_square_attacked,
     gen_pseudo_legal_moves, gen_tactical_moves,  make_move, undo_move,
 )
@@ -13,7 +13,7 @@ import time
 nodes = 0
 
 # Piece-Square Tables from Tomasz Michniewski's Simplified Evaluation Function
-piece_value = [0, 100, 320, 330, 500, 900, 0]
+piece_value = [100, 320, 330, 500, 900, 0, 0]
 
 white_pawn_pst = (
      0,   0,   0,   0,   0,   0,   0,   0,
@@ -92,7 +92,7 @@ white_king_eg_pst = (
     -50, -30, -30, -30, -30, -30, -30, -50,
 )
 
-piece_position_scores = [None] * 23
+piece_position_scores = [None] * 12
 
 pst_definitions = (
     (PAWN,   white_pawn_pst),
@@ -104,12 +104,12 @@ pst_definitions = (
 )
 
 for ptype, grid_64 in pst_definitions:
-    piece_position_scores[WHITE | ptype] = grid_64
-    piece_position_scores[BLACK | ptype] = tuple(grid_64[sq ^ 56] for sq in range(64))
+    piece_position_scores[(ptype << 1) | WHITE] = grid_64
+    piece_position_scores[(ptype << 1) | BLACK] = tuple(grid_64[sq ^ 56] for sq in range(64))
 
-king_eg_position_scores = [None] * 23
-king_eg_position_scores[WHITE | KING] = white_king_eg_pst
-king_eg_position_scores[BLACK | KING] = tuple(white_king_eg_pst[sq ^ 56] for sq in range(64))
+king_eg_position_scores = [None] * 12
+king_eg_position_scores[wK] = white_king_eg_pst
+king_eg_position_scores[bK] = tuple(white_king_eg_pst[sq ^ 56] for sq in range(64))
 
 ENDGAME_MATERIAL_THRESHOLD = 2000
 
@@ -162,7 +162,7 @@ def store_tt_entry(key, depth, score, flag, best_move, ply):
         "best_move": best_move,
     }
 
-def score_moves(moves, tt_move=None, pv_move=None):
+def score_moves(moves, board, tt_move=None, pv_move=None):
     scores = []
     for move in moves:
         if move == tt_move:
@@ -170,7 +170,7 @@ def score_moves(moves, tt_move=None, pv_move=None):
         elif move == pv_move:
             scores.append(1_500_000)
         else:
-            scores.append(move_priority(move))
+            scores.append(move_priority(move, board))
     return scores
 
 def pick_next_move(moves, scores, start_idx):
@@ -216,7 +216,7 @@ def find_best_move(gs, legal_moves=None, return_queue=None):
         print(f"Depth {depth}: {nodes - previous_nodes:,} nodes")
 
     elapsed = time.perf_counter() - start
-    print(f"Nodes: {nodes:,} | Time: {elapsed:.3f}s | NPS: {nodes / elapsed:,.0f}")
+    print(f"Nodes: {nodes:,} | Time: {elapsed:.3f}s | NPS: {nodes / max(elapsed, 1e-9):,.0f}")
     if return_queue is not None:
         return_queue.put(next_move)
     return next_move
@@ -256,9 +256,7 @@ def negamax(
         if alpha >= beta:
             return tt_score
 
-    moves = list(root_moves) if root_moves is not None else gen_pseudo_legal_moves(gs)
-
-    if depth == 0:
+    if depth <= 0:
         return quiescence(
             gs,
             alpha,
@@ -268,7 +266,9 @@ def negamax(
             q_depth=0
         )
 
-    move_scores = score_moves(moves, tt_move=tt_move, pv_move=pv_move)
+    moves = list(root_moves) if root_moves is not None else gen_pseudo_legal_moves(gs)
+
+    move_scores = score_moves(moves, gs["board"], tt_move=tt_move, pv_move=pv_move)
 
     max_score = -CHECKMATE
     best_move = None
@@ -320,15 +320,15 @@ def negamax(
         store_tt_entry(position_key, depth, max_score, flag, best_move, ply)
     return max_score
 
-def move_priority(move):
+def move_priority(move, board):
     score = 0
     captured = move_captured(move)
-    piece_moved = move_piece(move)
+    piece_moved = board[move_start(move)]
     promo = move_promo(move)
 
     if captured:
-        victim = piece_value[captured & TYPE_MASK]
-        attacker = piece_value[piece_moved & TYPE_MASK]
+        victim = piece_value[PAWN if move_is_ep(move) else (board[move_end(move)] >> 1)]
+        attacker = piece_value[piece_moved >> 1]
         score += 100 * victim - attacker
     if promo:
         if promo == QUEEN:
@@ -338,7 +338,7 @@ def move_priority(move):
         else:
             score += 100
     if not captured and not promo:
-        piece_type = piece_moved & TYPE_MASK
+        piece_type = piece_moved >> 1
         if piece_type != KING:
             pst = piece_position_scores[piece_moved]
             score += pst[move_end(move)] - pst[move_start(move)]
@@ -372,7 +372,8 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
         # Must search evasions when in check to avoid missing checkmate at MAX_Q_DEPTH
         moves = gen_pseudo_legal_moves(gs)
 
-    scores = [move_priority(m) for m in moves]
+    board = gs["board"]
+    scores = [move_priority(m, board) for m in moves]
     legal_moves_searched = 0
 
     for i in range(len(moves)):
@@ -380,7 +381,7 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
 
         # Delta pruning: skip captures that cannot possibly raise alpha
         if not in_check and not move_promo(move):
-            captured_val = piece_value[move_captured(move) & TYPE_MASK]
+            captured_val = piece_value[PAWN if move_is_ep(move) else (board[move_end(move)] >> 1)]
             if stand_pat + captured_val + 150 < alpha:
                 continue
 
@@ -418,7 +419,7 @@ def score_board(gs):
         val = piece_value[ptype]
         is_non_pawn = ptype != PAWN
 
-        w_piece = WHITE | ptype
+        w_piece = (ptype << 1) | WHITE
         w_pst = piece_position_scores[w_piece]
         bb = bitboards[w_piece]
         while bb:
@@ -429,7 +430,7 @@ def score_board(gs):
             if is_non_pawn:
                 non_pawn_material += val
 
-        b_piece = BLACK | ptype
+        b_piece = (ptype << 1) | BLACK
         b_pst = piece_position_scores[b_piece]
         bb = bitboards[b_piece]
         while bb:
@@ -444,12 +445,12 @@ def score_board(gs):
     eg_phase = 1.0 - mg_phase
 
     wk_score = (
-        mg_phase * piece_position_scores[WHITE | KING][gs["wk_pos"]]
-        + eg_phase * king_eg_position_scores[WHITE | KING][gs["wk_pos"]]
+        mg_phase * piece_position_scores[wK][gs["wk_pos"]]
+        + eg_phase * king_eg_position_scores[wK][gs["wk_pos"]]
     )
     bk_score = (
-        mg_phase * piece_position_scores[BLACK | KING][gs["bk_pos"]]
-        + eg_phase * king_eg_position_scores[BLACK | KING][gs["bk_pos"]]
+        mg_phase * piece_position_scores[bK][gs["bk_pos"]]
+        + eg_phase * king_eg_position_scores[bK][gs["bk_pos"]]
     )
     score += int(wk_score - bk_score)
 
