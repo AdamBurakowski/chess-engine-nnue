@@ -54,7 +54,6 @@ WKS = 1  # 0001
 BKS = 2  # 0010
 WQS = 4  # 0100
 BQS = 8  # 1000
-CASTLING_RIGHTS = WKS | BKS | WQS | BQS
 
 FLAG_QUIET       = 0x0
 FLAG_DOUBLE_PUSH = 0x1
@@ -63,6 +62,13 @@ FLAG_QUEENSIDE   = 0x3
 FLAG_CAPTURE     = 0x4
 FLAG_EP          = 0x5
 FLAG_PROMO       = 0x8
+
+STARTING_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+FEN_PIECE_MAP = {
+    "P": wP, "N": wN, "B": wB, "R": wR, "Q": wQ, "K": wK,
+    "p": bP, "n": bN, "b": bB, "r": bR, "q": bQ, "k": bK,
+}
 
 
 def init_leaper_tables():
@@ -240,16 +246,71 @@ def is_insufficient_material(gs):
         return (((sq1 >> 3) + (sq1 & 7)) & 1) == (((sq2 >> 3) + (sq2 & 7)) & 1)
     return False
 
-def create_game_state():
-    board = [
-        bR, bN, bB, bQ, bK, bB, bN, bR,
-        bP, bP, bP, bP, bP, bP, bP, bP,
-        EM, EM, EM, EM, EM, EM, EM, EM,
-        EM, EM, EM, EM, EM, EM, EM, EM,
-        EM, EM, EM, EM, EM, EM, EM, EM,
-        EM, EM, EM, EM, EM, EM, EM, EM,
-        wP, wP, wP, wP, wP, wP, wP, wP,
-        wR, wN, wB, wQ, wK, wB, wN, wR,]
+def create_game_state(fen=STARTING_FEN):
+    parts = fen.strip().split()
+    if len(parts) < 2 or parts[1] not in ("w", "b"):
+        raise ValueError(f"Invalid FEN side to move: {fen}")
+
+    ranks = parts[0].split("/")
+    if len(ranks) != 8:
+        raise ValueError(f"Invalid FEN rank count: {fen}")
+
+    board = [EMPTY] * 64
+    wk_pos = -1
+    bk_pos = -1
+
+    for r, rank in enumerate(ranks):
+        c = 0
+        for ch in rank:
+            if "1" <= ch <= "8":
+                c += int(ch)
+            else:
+                piece = FEN_PIECE_MAP.get(ch)
+                if piece is None or c >= 8:
+                    raise ValueError(f"Invalid FEN piece placement: {fen}")
+                sq = (r << 3) | c
+                board[sq] = piece
+                if piece == wK:
+                    if wk_pos != -1:
+                        raise ValueError(f"Multiple white kings in FEN: {fen}")
+                    wk_pos = sq
+                elif piece == bK:
+                    if bk_pos != -1:
+                        raise ValueError(f"Multiple black kings in FEN: {fen}")
+                    bk_pos = sq
+                c += 1
+        if c != 8:
+            raise ValueError(f"Invalid FEN rank width: {fen}")
+
+    if wk_pos == -1 or bk_pos == -1:
+        raise ValueError(f"Missing king in FEN: {fen}")
+
+    castle = parts[2] if len(parts) > 2 else "-"
+    if castle != "-" and (not castle or any(ch not in "KQkq" for ch in castle)):
+        raise ValueError(f"Invalid FEN castling rights: {fen}")
+    castling_rights = (
+        (WKS if "K" in castle else 0)
+        | (WQS if "Q" in castle else 0)
+        | (BKS if "k" in castle else 0)
+        | (BQS if "q" in castle else 0)
+    )
+
+    ep = parts[3] if len(parts) > 3 else "-"
+    if ep == "-":
+        en_passant_possible = -1
+    elif len(ep) == 2 and "a" <= ep[0] <= "h" and ep[1] in ("3", "6"):
+        c = ord(ep[0]) - ord("a")
+        r = 8 - int(ep[1])
+        en_passant_possible = (r << 3) | c
+    else:
+        raise ValueError(f"Invalid FEN en passant square: {fen}")
+
+    if len(parts) > 4:
+        if not parts[4].isdigit():
+            raise ValueError(f"Invalid FEN halfmove clock: {fen}")
+        half_move_clock = int(parts[4])
+    else:
+        half_move_clock = 0
 
     bitboards = [0] * 12
     occ = [0] * 2
@@ -264,17 +325,17 @@ def create_game_state():
         "bitboards": bitboards,
         "occ": occ,
         "occ_all": occ[WHITE] | occ[BLACK],
-        "white_move": True,
+        "white_move": parts[1] == "w",
         "move_log": [],
         "san_log": [],
-        "wk_pos": 60,
-        "bk_pos": 4,
-        "en_passant_possible": -1,
-        "en_passant_possible_log": [-1],
-        "castling_rights": CASTLING_RIGHTS,
-        "castling_rights_log": [CASTLING_RIGHTS],
+        "wk_pos": wk_pos,
+        "bk_pos": bk_pos,
+        "en_passant_possible": en_passant_possible,
+        "en_passant_possible_log": [en_passant_possible],
+        "castling_rights": castling_rights,
+        "castling_rights_log": [castling_rights],
         "state_log": [],
-        "half_move_clock": 0,
+        "half_move_clock": half_move_clock,
         "zobrist_hash": 0,
         "position_history": [],
         "repetition_counts": {},
