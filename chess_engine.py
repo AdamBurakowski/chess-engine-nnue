@@ -5,8 +5,8 @@ from chess_board import (
     PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING,
     WHITE, BLACK, wP, bP, wK, bK,
     move_start, move_end, move_is_ep, move_captured,
-    move_promo, move_is_castle, is_square_attacked,
-    gen_pseudo_legal_moves, gen_tactical_moves,  make_move, undo_move,
+    move_promo, move_is_castle, gen_legal_moves, gen_tactical_moves,
+    make_move, undo_move,
 )
 import time
 
@@ -189,7 +189,7 @@ def find_best_move(gs, legal_moves=None, return_queue=None):
     global next_move, nodes, current_root_depth
     nodes = 0
 
-    root_moves = list(legal_moves) if legal_moves is not None else gen_pseudo_legal_moves(gs)
+    root_moves = list(legal_moves) if legal_moves is not None else gen_legal_moves(gs)
     if not root_moves:
         return None
 
@@ -266,20 +266,19 @@ def negamax(
             q_depth=0
         )
 
-    moves = list(root_moves) if root_moves is not None else gen_pseudo_legal_moves(gs)
+    moves = list(root_moves) if root_moves is not None else gen_legal_moves(gs)
+    if not moves:
+        return -(CHECKMATE - ply) if gs["checkers"] else 0
 
     move_scores = score_moves(moves, gs["board"], tt_move=tt_move, pv_move=pv_move)
 
     max_score = -CHECKMATE
     best_move = None
-    legal_moves_searched = 0
 
     for i in range(len(moves)):
         move = pick_next_move(moves, move_scores, i)
 
-        if not make_move(gs, move):
-            continue
-        legal_moves_searched += 1
+        make_move(gs, move)
 
         score = -negamax(
             gs,
@@ -301,13 +300,6 @@ def negamax(
         alpha = max(alpha, max_score)
         if alpha >= beta:
             break
-
-    if legal_moves_searched == 0:
-        king_sq = gs["wk_pos"] if gs["white_move"] else gs["bk_pos"]
-        enemy_color = BLACK if gs["white_move"] else WHITE
-        if is_square_attacked(gs, king_sq, enemy_color):
-            return -(CHECKMATE - ply)
-        return 0
 
     if max_score <= original_alpha:
         flag = UPPER_BOUND
@@ -354,9 +346,7 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
     if (ply > 0 and gs["repetition_counts"].get(gs["zobrist_hash"], 0) >= 2) or gs["half_move_clock"] >= 100:
         return 0
 
-    king_sq = gs["wk_pos"] if gs["white_move"] else gs["bk_pos"]
-    enemy_color = BLACK if gs["white_move"] else WHITE
-    in_check = is_square_attacked(gs, king_sq, enemy_color)
+    in_check = bool(gs["checkers"])
 
     if not in_check:
         stand_pat = color_multiplier * score_board(gs)
@@ -370,11 +360,12 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
         moves = gen_tactical_moves(gs)
     else:
         # Must search evasions when in check to avoid missing checkmate at MAX_Q_DEPTH
-        moves = gen_pseudo_legal_moves(gs)
+        moves = gen_legal_moves(gs)
+        if not moves:
+            return -(CHECKMATE - ply)
 
     board = gs["board"]
     scores = [move_priority(m, board) for m in moves]
-    legal_moves_searched = 0
 
     for i in range(len(moves)):
         move = pick_next_move(moves, scores, i)
@@ -385,9 +376,7 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
             if stand_pat + captured_val + 150 < alpha:
                 continue
 
-        if not make_move(gs, move):
-            continue
-        legal_moves_searched += 1
+        make_move(gs, move)
 
         score = -quiescence(
             gs,
@@ -404,9 +393,6 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
             return beta
         if score > alpha:
             alpha = score
-
-    if in_check and legal_moves_searched == 0:
-        return -(CHECKMATE - ply)
 
     return alpha
 
