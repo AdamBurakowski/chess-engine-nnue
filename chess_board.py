@@ -70,6 +70,42 @@ FEN_PIECE_MAP = {
     "p": bP, "n": bN, "b": bB, "r": bR, "q": bQ, "k": bK,
 }
 
+BETWEEN = [[0] * 64 for _ in range(64)]
+LINE = [[0] * 64 for _ in range(64)]
+
+
+def init_between_line_tables():
+    for sq1 in range(64):
+        r1, c1 = sq1 >> 3, sq1 & 7
+        for sq2 in range(64):
+            if sq1 == sq2:
+                continue
+            r2, c2 = sq2 >> 3, sq2 & 7
+            dr, dc = r2 - r1, c2 - c1
+            if dr == 0 or dc == 0 or abs(dr) == abs(dc):
+                sr = (dr > 0) - (dr < 0)
+                sc = (dc > 0) - (dc < 0)
+
+                r, c = r1 + sr, c1 + sc
+                while (r, c) != (r2, c2):
+                    BETWEEN[sq1][sq2] |= 1 << ((r << 3) | c)
+                    r += sr
+                    c += sc
+
+                line = 0
+                r, c = r1, c1
+                while 0 <= r < 8 and 0 <= c < 8:
+                    line |= 1 << ((r << 3) | c)
+                    r += sr
+                    c += sc
+                r, c = r1 - sr, c1 - sc
+                while 0 <= r < 8 and 0 <= c < 8:
+                    line |= 1 << ((r << 3) | c)
+                    r -= sr
+                    c -= sc
+                LINE[sq1][sq2] = line
+
+init_between_line_tables()
 
 def init_leaper_tables():
     knight_deltas = ((-2, -1), (-2, 1), (-1, -2), (-1, 2), (1, -2), (1, 2), (2, -1), (2, 1))
@@ -325,6 +361,10 @@ def create_game_state(fen=STARTING_FEN):
         "bitboards": bitboards,
         "occ": occ,
         "occ_all": occ[WHITE] | occ[BLACK],
+        "threats": 0,
+        "threats_by": [0] * 6,
+        "checkers": 0,
+        "pinned": 0,
         "white_move": parts[1] == "w",
         "move_log": [],
         "san_log": [],
@@ -346,21 +386,48 @@ def create_game_state(fen=STARTING_FEN):
     gs["zobrist_hash"] = zobrist_hash
     gs["position_history"] = [zobrist_hash]
     gs["repetition_counts"] = {zobrist_hash: 1}
+    update_threats(gs)
+
     return gs
 
 def verify_bitboards(gs):
     expected_bb = [0] * 12
     expected_occ = [0] * 2
+    expected_wk = -1
+    expected_bk = -1
+
     for sq, piece in enumerate(gs["board"]):
         if piece != EMPTY:
             bit = 1 << sq
             expected_bb[piece] |= bit
             expected_occ[piece & COLOR_MASK] |= bit
+            if piece == wK:
+                expected_wk = sq
+            elif piece == bK:
+                expected_bk = sq
 
     assert gs["bitboards"] == expected_bb, "Piece bitboard desync!"
     assert gs["occ"][WHITE] == expected_occ[WHITE], "occ_w desync!"
     assert gs["occ"][BLACK] == expected_occ[BLACK], "occ_b desync!"
     assert gs["occ_all"] == (expected_occ[WHITE] | expected_occ[BLACK]), "occ_all desync!"
+    assert gs["wk_pos"] == expected_wk, "wk_pos desync!"
+    assert gs["bk_pos"] == expected_bk, "bk_pos desync!"
+
+    saved_tactical = (
+        gs["threats"],
+        list(gs["threats_by"]),
+        gs["checkers"],
+        gs["pinned"],
+    )
+    update_threats(gs)
+    assert gs["threats"] == saved_tactical[0], "threats desync!"
+    assert gs["threats_by"] == saved_tactical[1], "threats_by desync!"
+    assert gs["checkers"] == saved_tactical[2], "checkers desync!"
+    assert gs["pinned"] == saved_tactical[3], "pinned desync!"
+
+    king_sq = gs["wk_pos"] if gs["white_move"] else gs["bk_pos"]
+    enemy_color = BLACK if gs["white_move"] else WHITE
+    assert bool(gs["checkers"]) == is_square_attacked(gs, king_sq, enemy_color), "checkers/attack oracle mismatch!"
 
 def verify_zobrist_hash(gs):
     calculated = compute_zobrist_hash(gs)
@@ -396,7 +463,7 @@ def get_game_outcome(gs, legal_moves):
         white_move = gs["white_move"]
         king_sq = gs["wk_pos"] if white_move else gs["bk_pos"]
         enemy_color = BLACK if white_move else WHITE
-        if is_square_attacked(gs, king_sq, enemy_color):
+        if bool(gs["threats"] & (1 << king_sq)):
             return "Black wins by checkmate" if white_move else "White wins by checkmate"
         return "Draw by stalemate"
     if is_threefold_repetition(gs):
@@ -426,6 +493,10 @@ def make_move(gs, move):
     gs["state_log"].append((
         gs["zobrist_hash"],
         gs["half_move_clock"],
+        gs["threats"],
+        gs["threats_by"],
+        gs["checkers"],
+        gs["pinned"],
         piece_captured,
     ))
 
@@ -511,16 +582,7 @@ def make_move(gs, move):
     gs["position_history"].append(zobrist)
     update_repetition_history(gs, zobrist)
 
-    if gs["white_move"]:
-        moved_king_sq = gs["bk_pos"]
-        opponent_color = WHITE
-    else:
-        moved_king_sq = gs["wk_pos"]
-        opponent_color = BLACK
-
-    if is_square_attacked(gs, moved_king_sq, opponent_color):
-        undo_move(gs)
-        return False
+    update_threats(gs)
 
     return True
 
@@ -560,7 +622,15 @@ def undo_move(gs):
         occ = gs["occ"]
 
         move = gs["move_log"].pop()
-        prev_hash, prev_half_move, piece_captured = gs["state_log"].pop()
+        (
+            prev_hash,
+            prev_half_move,
+            prev_threats,
+            prev_threats_by,
+            prev_checkers,
+            prev_pinned,
+            piece_captured,
+        ) = gs["state_log"].pop()
         current_hash = gs["zobrist_hash"]
         rep_counts = gs["repetition_counts"]
         count = rep_counts[current_hash]
@@ -632,40 +702,163 @@ def undo_move(gs):
         gs["occ_all"] = occ[WHITE] | occ[BLACK]
         gs["zobrist_hash"] = prev_hash
 
-def gen_pseudo_legal_moves(gs, quiet=True):
+        gs["threats"] = prev_threats
+        gs["threats_by"] = prev_threats_by
+        gs["checkers"] = prev_checkers
+        gs["pinned"] = prev_pinned
+
+def gen_legal_moves(gs, quiet=True):
     moves = []
     board = gs["board"]
     white_move = gs["white_move"]
     bitboards = gs["bitboards"]
     occ = gs["occ"]
     occ_all = gs["occ_all"]
+    checkers = gs["checkers"]
+    pinned = gs["pinned"]
 
     ally_color, enemy_color = (WHITE, BLACK) if white_move else (BLACK, WHITE)
+    king_sq = gs["wk_pos"] if white_move else gs["bk_pos"]
     valid_targets = occ[enemy_color] if not quiet else (~occ[ally_color] & MASK_64)
 
-    gen_pawn_moves(gs, moves, quiet=quiet)
-    gen_leaper_moves(board, bitboards[(KNIGHT << 1) | ally_color], valid_targets, KNIGHT_ATTACKS, moves)
-    gen_leaper_moves(board, bitboards[(KING << 1) | ally_color], valid_targets, KING_ATTACKS, moves)
-    gen_slider_moves(board, bitboards[(BISHOP << 1) | ally_color], valid_targets, get_bishop_attacks, occ_all, moves)
-    gen_slider_moves(board, bitboards[(ROOK << 1) | ally_color], valid_targets, get_rook_attacks, occ_all, moves)
-    gen_slider_moves(board, bitboards[(QUEEN << 1) | ally_color], valid_targets, get_queen_attacks, occ_all, moves)
+    gen_leaper_moves(
+        board,
+        1 << king_sq,
+        valid_targets & ~gs["threats"],
+        KING_ATTACKS,
+        moves
+    )
 
-    if quiet:
-        gen_castle_moves(gs, moves)
+    if checkers & (checkers - 1):
+        return moves
+
+    if checkers:
+        checker_sq = checkers.bit_length() - 1
+        evasion_mask = BETWEEN[king_sq][checker_sq] | checkers
+    else:
+        evasion_mask = MASK_64
+        if quiet:
+            gen_castle_moves(gs, moves)
+
+    non_king_targets = valid_targets & evasion_mask
+
+    gen_pawn_moves(
+        gs,
+        moves,
+        evasion_mask,
+        quiet=quiet
+    )
+
+    gen_leaper_moves(
+        board,
+        bitboards[(KNIGHT << 1) | ally_color] & ~pinned,
+        non_king_targets,
+        KNIGHT_ATTACKS,
+        moves
+    )
+
+    for ptype, attack_fn in (
+        (BISHOP, get_bishop_attacks),
+        (ROOK, get_rook_attacks),
+        (QUEEN, get_queen_attacks),
+    ):
+        sliders = bitboards[(ptype << 1) | ally_color]
+        gen_slider_moves(board, sliders & ~pinned, non_king_targets, attack_fn, occ_all, moves)
+        gen_slider_moves(board, sliders & pinned, non_king_targets, attack_fn, occ_all, moves, king_sq, True)
 
     return moves
 
 def gen_tactical_moves(gs):
-    return gen_pseudo_legal_moves(gs, quiet=False)
+    return gen_legal_moves(gs, quiet=False)
 
-def gen_legal_moves(gs):
-    legal_moves = []
-    for move in gen_pseudo_legal_moves(gs):
-        if make_move(gs, move):
-            undo_move(gs)
-            legal_moves.append(move)
+def update_threats(gs):
+    bitboards = gs["bitboards"]
+    occ = gs["occ"]
+    occ_all = gs["occ_all"]
 
-    return legal_moves
+    if gs["white_move"]:
+        ally_color, enemy_color = WHITE, BLACK
+        king_sq = gs["wk_pos"]
+        pawns = bitboards[bP]
+        pawn_threats = (((pawns & NOT_A_FILE) << 7) | ((pawns & NOT_H_FILE) << 9)) & MASK_64
+    else:
+        ally_color, enemy_color = BLACK, WHITE
+        king_sq = gs["bk_pos"]
+        pawns = bitboards[wP]
+        pawn_threats = ((pawns & NOT_A_FILE) >> 9) | ((pawns & NOT_H_FILE) >> 7)
+
+    occ_no_king = occ_all ^ (1 << king_sq)
+
+    knight_threats = 0
+    bb = bitboards[(KNIGHT << 1) | enemy_color]
+    while bb:
+        lsb = bb & -bb
+        knight_threats |= KNIGHT_ATTACKS[lsb.bit_length() - 1]
+        bb ^= lsb
+
+    bishop_threats = 0
+    bb = bitboards[(BISHOP << 1) | enemy_color]
+    while bb:
+        lsb = bb & -bb
+        bishop_threats |= get_bishop_attacks(lsb.bit_length() - 1, occ_no_king)
+        bb ^= lsb
+
+    rook_threats = 0
+    bb = bitboards[(ROOK << 1) | enemy_color]
+    while bb:
+        lsb = bb & -bb
+        rook_threats |= get_rook_attacks(lsb.bit_length() - 1, occ_no_king)
+        bb ^= lsb
+
+    queen_threats = 0
+    bb = bitboards[(QUEEN << 1) | enemy_color]
+    while bb:
+        lsb = bb & -bb
+        queen_threats |= get_queen_attacks(lsb.bit_length() - 1, occ_no_king)
+        bb ^= lsb
+
+    enemy_king_sq = gs["bk_pos"] if enemy_color == BLACK else gs["wk_pos"]
+    king_threats = KING_ATTACKS[enemy_king_sq]
+
+    gs["threats_by"] = [
+        pawn_threats,
+        knight_threats,
+        bishop_threats,
+        rook_threats,
+        queen_threats,
+        king_threats,
+    ]
+    gs["threats"] = (
+        pawn_threats
+        | knight_threats
+        | bishop_threats
+        | rook_threats
+        | queen_threats
+        | king_threats
+    )
+
+    enemy_pawns = bitboards[(PAWN << 1) | enemy_color]
+    enemy_knights = bitboards[(KNIGHT << 1) | enemy_color]
+    enemy_bq = bitboards[(BISHOP << 1) | enemy_color] | bitboards[(QUEEN << 1) | enemy_color]
+    enemy_rq = bitboards[(ROOK << 1) | enemy_color] | bitboards[(QUEEN << 1) | enemy_color]
+
+    gs["checkers"] = (
+        (PAWN_ATTACKS[ally_color][king_sq] & enemy_pawns)
+        | (KNIGHT_ATTACKS[king_sq] & enemy_knights)
+        | (get_bishop_attacks(king_sq, occ_all) & enemy_bq)
+        | (get_rook_attacks(king_sq, occ_all) & enemy_rq)
+    )
+
+    pinned = 0
+    sliders = (get_rook_attacks(king_sq, 0) & enemy_rq) | (get_bishop_attacks(king_sq, 0) & enemy_bq)
+    while sliders:
+        lsb = sliders & -sliders
+        slider_sq = lsb.bit_length() - 1
+        sliders ^= lsb
+        between = BETWEEN[king_sq][slider_sq] & occ_all
+        if between and not (between & (between - 1)):
+            pinned |= between & occ[ally_color]
+    gs["pinned"] = pinned
 
 def is_square_attacked(gs, sq, by_color):
     bitboards = gs["bitboards"]
@@ -700,94 +893,143 @@ def add_pawn_move(start_sq, end_sq, is_capture, is_promo, moves):
     else:
         moves.append(encode_move(start_sq, end_sq, cap_flag))
 
-def gen_pawn_moves(gs, moves, quiet=True):
+def gen_pawn_moves(gs, moves, ev_mask, quiet=True):
+    bitboards = gs["bitboards"]
     occ_all = gs["occ_all"]
     empty = ~occ_all & MASK_64
     ep_sq = gs["en_passant_possible"]
     white_move = gs["white_move"]
+    checkers = gs["checkers"]
+    pinned = gs["pinned"]
 
     if white_move:
+        king_sq = gs["wk_pos"]
         pawns = gs["bitboards"][wP]
         enemy_occ = gs["occ"][BLACK]
 
-        cp_left = ((pawns & NOT_A_FILE) >> 9) & enemy_occ
+        cp_left = ((pawns & NOT_A_FILE) >> 9) & enemy_occ & ev_mask
         while cp_left:
             lsb = cp_left & -cp_left
             end_sq = lsb.bit_length() - 1
             cp_left ^= lsb
-            add_pawn_move(end_sq + 9, end_sq, True, bool(lsb & RANK_8), moves)
+            start_sq = end_sq + 9
+            if (pinned & (1 << start_sq)) and not (lsb & LINE[king_sq][start_sq]):
+                continue
+            add_pawn_move(start_sq, end_sq, True, bool(lsb & RANK_8), moves)
 
-        cp_right = ((pawns & NOT_H_FILE) >> 7) & enemy_occ
+        cp_right = ((pawns & NOT_H_FILE) >> 7) & enemy_occ & ev_mask
         while cp_right:
             lsb = cp_right & -cp_right
             end_sq = lsb.bit_length() - 1
             cp_right ^= lsb
-            add_pawn_move(end_sq + 7, end_sq, True, bool(lsb & RANK_8), moves)
+            start_sq = end_sq + 7
+            if (pinned & (1 << start_sq)) and not (lsb & LINE[king_sq][start_sq]):
+                continue
+            add_pawn_move(start_sq, end_sq, True, bool(lsb & RANK_8), moves)
 
         if ep_sq != -1:
-            ep_attackers = PAWN_ATTACKS[BLACK][ep_sq] & pawns
-            while ep_attackers:
-                lsb = ep_attackers & -ep_attackers
-                start_sq = lsb.bit_length() - 1
-                ep_attackers ^= lsb
-                moves.append(encode_move(start_sq, ep_sq, FLAG_EP))
+            cp_sq = ep_sq + 8
+            ep_bit = 1 << ep_sq
+            if not checkers or (ev_mask & ep_bit) or (checkers == (1 << cp_sq)):
+                enemy_rq = bitboards[bR] | bitboards[bQ]
+                enemy_bq = bitboards[bB] | bitboards[bQ]
+                ep_attackers = PAWN_ATTACKS[BLACK][ep_sq] & pawns
+                while ep_attackers:
+                    lsb = ep_attackers & -ep_attackers
+                    start_sq = lsb.bit_length() - 1
+                    ep_attackers ^= lsb
+                    occ_after_ep = occ_all ^ (1 << start_sq) ^ (1 << cp_sq) ^ ep_bit
+                    if not (
+                        (get_rook_attacks(king_sq, occ_after_ep) & enemy_rq)
+                        or (get_bishop_attacks(king_sq, occ_after_ep) & enemy_bq)
+                    ):
+                        moves.append(encode_move(start_sq, ep_sq, FLAG_EP))
 
         single_push = (pawns >> 8) & empty
-        pushes = (single_push & RANK_8) if not quiet else single_push
+        pushes = ((single_push & RANK_8) if not quiet else single_push) & ev_mask
         while pushes:
             lsb = pushes & -pushes
             end_sq = lsb.bit_length() - 1
             pushes ^= lsb
+            start_sq = end_sq + 8
+            if (pinned & (1 << start_sq)) and not (lsb & LINE[king_sq][start_sq]):
+                continue
             add_pawn_move(end_sq + 8, end_sq, False, bool(lsb & RANK_8), moves)
 
         if quiet:
-            double_push = ((single_push & RANK_3) >> 8) & empty
+            double_push = (((single_push & RANK_3) >> 8) & empty) & ev_mask
             while double_push:
                 lsb = double_push & -double_push
                 end_sq = lsb.bit_length() - 1
                 double_push ^= lsb
+                start_sq = end_sq + 16
+                if (pinned & (1 << start_sq)) and not (lsb & LINE[king_sq][start_sq]):
+                    continue
                 moves.append(encode_move(end_sq + 16, end_sq, FLAG_DOUBLE_PUSH))
     else:
+        king_sq = gs["bk_pos"]
         pawns = gs["bitboards"][bP]
         enemy_occ = gs["occ"][WHITE]
 
-        cp_left = ((pawns & NOT_A_FILE) << 7) & enemy_occ
+        cp_left = ((pawns & NOT_A_FILE) << 7) & enemy_occ & ev_mask
         while cp_left:
             lsb = cp_left & -cp_left
             end_sq = lsb.bit_length() - 1
             cp_left ^= lsb
-            add_pawn_move(end_sq - 7, end_sq, True, bool(lsb & RANK_1), moves)
+            start_sq = end_sq - 7
+            if (pinned & (1 << start_sq)) and not (lsb & LINE[king_sq][start_sq]):
+                continue
+            add_pawn_move(start_sq, end_sq, True, bool(lsb & RANK_1), moves)
 
-        cp_right = ((pawns & NOT_H_FILE) << 9) & enemy_occ
+        cp_right = ((pawns & NOT_H_FILE) << 9) & enemy_occ & ev_mask
         while cp_right:
             lsb = cp_right & -cp_right
             end_sq = lsb.bit_length() - 1
             cp_right ^= lsb
-            add_pawn_move(end_sq - 9, end_sq, True, bool(lsb & RANK_1), moves)
+            start_sq = end_sq - 9
+            if (pinned & (1 << start_sq)) and not (lsb & LINE[king_sq][start_sq]):
+                continue
+            add_pawn_move(start_sq, end_sq, True, bool(lsb & RANK_1), moves)
 
         if ep_sq != -1:
-            ep_attackers = PAWN_ATTACKS[WHITE][ep_sq] & pawns
-            while ep_attackers:
-                lsb = ep_attackers & -ep_attackers
-                start_sq = lsb.bit_length() - 1
-                ep_attackers ^= lsb
-                moves.append(encode_move(start_sq, ep_sq, FLAG_EP))
+            cp_sq = ep_sq - 8
+            ep_bit = 1 << ep_sq
+            if not checkers or (ev_mask & ep_bit) or (checkers == (1 << cp_sq)):
+                enemy_rq = bitboards[wR] | bitboards[wQ]
+                enemy_bq = bitboards[wB] | bitboards[wQ]
+                ep_attackers = PAWN_ATTACKS[WHITE][ep_sq] & pawns
+                while ep_attackers:
+                    lsb = ep_attackers & -ep_attackers
+                    start_sq = lsb.bit_length() - 1
+                    ep_attackers ^= lsb
+                    occ_after_ep = occ_all ^ (1 << start_sq) ^ (1 << cp_sq) ^ ep_bit
+                    if not (
+                        (get_rook_attacks(king_sq, occ_after_ep) & enemy_rq)
+                        or (get_bishop_attacks(king_sq, occ_after_ep) & enemy_bq)
+                    ):
+                        moves.append(encode_move(start_sq, ep_sq, FLAG_EP))
 
         single_push = (pawns << 8) & empty
-        pushes = (single_push & RANK_1) if not quiet else single_push
+        pushes = ((single_push & RANK_1) if not quiet else single_push) & ev_mask
         while pushes:
             lsb = pushes & -pushes
             end_sq = lsb.bit_length() - 1
             pushes ^= lsb
-            add_pawn_move(end_sq - 8, end_sq, False, bool(lsb & RANK_1), moves)
+            start_sq = end_sq - 8
+            if (pinned & (1 << start_sq)) and not (lsb & LINE[king_sq][start_sq]):
+                continue
+            add_pawn_move(start_sq, end_sq, False, bool(lsb & RANK_1), moves)
 
         if quiet:
-            double_push = ((single_push & RANK_6) << 8) & empty
+            double_push = ((single_push & RANK_6) << 8) & empty & ev_mask
             while double_push:
                 lsb = double_push & -double_push
                 end_sq = lsb.bit_length() - 1
                 double_push ^= lsb
-                moves.append(encode_move(end_sq - 16, end_sq, FLAG_DOUBLE_PUSH))
+                start_sq = end_sq - 16
+                if (pinned & (1 << start_sq)) and not (lsb & LINE[king_sq][start_sq]):
+                    continue
+                moves.append(encode_move(start_sq, end_sq, FLAG_DOUBLE_PUSH))
 
 def serialize_moves(board, start_sq, targets, moves):
     while targets:
@@ -804,37 +1046,37 @@ def gen_leaper_moves(board, bb, valid_targets, attack_table, moves):
         bb ^= lsb
         serialize_moves(board, sq, attack_table[sq] & valid_targets, moves)
 
-def gen_slider_moves(board, bb, valid_targets, attack_fn, occ_all, moves):
+def gen_slider_moves(board, bb, valid_targets, attack_fn, occ_all, moves, king_sq=None, pinned=False):
     while bb:
         lsb = bb & -bb
         sq = lsb.bit_length() - 1
         bb ^= lsb
-        targets = attack_fn(sq, occ_all) & valid_targets
+        if not pinned:
+            targets = attack_fn(sq, occ_all) & valid_targets
+        else:
+            targets = attack_fn(sq, occ_all) & valid_targets & LINE[king_sq][sq]
         serialize_moves(board, sq, targets, moves)
 
 def gen_castle_moves(gs, moves):
     white_move = gs["white_move"]
-    enemy_color = BLACK if white_move else WHITE
-    king_sq = gs["wk_pos"] if white_move else gs["bk_pos"]
+    threats = gs["threats"]
     occ_all = gs["occ_all"]
     rights = gs["castling_rights"]
 
-    if is_square_attacked(gs, king_sq, enemy_color):
-        return
 
     if white_move:
         if (rights & WKS) and not (occ_all & ((1 << 61) | (1 << 62))):
-            if not is_square_attacked(gs, 61, BLACK) and not is_square_attacked(gs, 62, BLACK):
+            if not (threats & ((1 << 60) | (1 << 61) | (1 << 62))):
                 moves.append(encode_move(60, 62, FLAG_KINGSIDE))
         if (rights & WQS) and not (occ_all & ((1 << 57) | (1 << 58) | (1 << 59))):
-            if not is_square_attacked(gs, 59, BLACK) and not is_square_attacked(gs, 58, BLACK):
+            if not (threats & ((1 << 60) | (1 << 59) | (1 << 58))):
                 moves.append(encode_move(60, 58, FLAG_QUEENSIDE))
     else:
         if (rights & BKS) and not (occ_all & ((1 << 5) | (1 << 6))):
-            if not is_square_attacked(gs, 5, WHITE) and not is_square_attacked(gs, 6, WHITE):
+            if not (threats & ((1 << 4) | (1 << 5) | (1 << 6))):
                 moves.append(encode_move(4, 6, FLAG_KINGSIDE))
         if (rights & BQS) and not (occ_all & ((1 << 1) | (1 << 2) | (1 << 3))):
-            if not is_square_attacked(gs, 3, WHITE) and not is_square_attacked(gs, 2, WHITE):
+            if not (threats & ((1 << 4) | (1 << 3) | (1 << 2))):
                 moves.append(encode_move(4, 2, FLAG_QUEENSIDE))
 
 COLS_TO_FILES = ("a", "b", "c", "d", "e", "f", "g", "h")
@@ -911,20 +1153,10 @@ def move_to_san(gs, move, legal_moves=None):
         capture_str = "x" if captured else ""
         san = f"{PIECE_SYMBOLS[ptype]}{disambig}{capture_str}{sq_to_algebraic(end_sq)}"
 
-    if make_move(gs, move):
-        enemy_color = BLACK if gs["white_move"] else WHITE
-        enemy_king_sq = gs["wk_pos"] if gs["white_move"] else gs["bk_pos"]
-
-        if is_square_attacked(gs, enemy_king_sq, enemy_color):
-            has_reply = False
-            for reply in gen_pseudo_legal_moves(gs):
-                if make_move(gs, reply):
-                    undo_move(gs)
-                    has_reply = True
-                    break
-            san += "#" if not has_reply else "+"
-
-        undo_move(gs)
+    make_move(gs, move)
+    if gs["checkers"]:
+        san += "+" if gen_legal_moves(gs) else "#"
+    undo_move(gs)
 
     return san
 
