@@ -3,14 +3,18 @@
 # Robot doing robot things
 from chess_board import (
     PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING,
-    WHITE, BLACK, wP, bP, wK, bK,
+    WHITE, BLACK, COLOR_MASK,
+    wP, bP, wB, bB, wR, bR, wQ, bQ, wK, bK,
     move_start, move_end, move_is_ep, move_captured,
     move_promo, move_is_castle, gen_legal_moves, gen_tactical_moves,
-    make_move, undo_move,
+    make_move, undo_move, attackers_to,
+    get_bishop_attacks, get_rook_attacks,
 )
 import time
 
 nodes = 0
+
+SEE_VALUES = (100, 300, 320, 500, 900, 20000, 0)
 
 # Piece-Square Tables from Tomasz Michniewski's Simplified Evaluation Function
 piece_value = [100, 320, 330, 500, 900, 0, 0]
@@ -441,3 +445,66 @@ def score_board(gs):
     score += int(wk_score - bk_score)
 
     return score
+
+def see_ge(gs, move, threshold=0):
+    if move_is_castle(move):
+        return threshold <= 0
+
+    board = gs["board"]
+    bb = gs["bitboards"]
+    start_sq = move_start(move)
+    end_sq = move_end(move)
+    promo = move_promo(move)
+    is_ep = move_is_ep(move)
+
+    victim = PAWN if is_ep else (board[end_sq] >> 1)
+    promo_gain = (SEE_VALUES[promo] - SEE_VALUES[PAWN]) if promo else 0
+    swap = SEE_VALUES[victim] + promo_gain - threshold
+    if swap < 0:
+        return False
+
+    attacker = promo if promo else (board[start_sq] >> 1)
+    swap = SEE_VALUES[attacker] - swap
+    if swap <= 0:
+        return True
+
+    occ = gs["occ_all"] ^ (1 << start_sq) ^ (1 << end_sq)
+    if is_ep:
+        occ ^= 1 << ((start_sq & 56) | (end_sq & 7))
+
+    attackers = attackers_to(gs, end_sq, occ)
+    bq = bb[wB] | bb[bB] | bb[wQ] | bb[bQ]
+    rq = bb[wR] | bb[bR] | bb[wQ] | bb[bQ]
+
+    stm = (board[start_sq] & COLOR_MASK) ^ 1
+    res = 1
+
+    while True:
+        attackers &= occ
+        stm_attackers = attackers & gs["occ"][stm]
+        if not stm_attackers:
+            break
+
+        res ^= 1
+
+        for pt in range(PAWN, KING + 1):
+            piece_bb = stm_attackers & bb[(pt << 1) | stm]
+            if piece_bb:
+                if pt == KING and (attackers & ~stm_attackers):
+                    res ^= 1
+                    return bool(res)
+                lsb = piece_bb & -piece_bb
+                occ ^= lsb
+                if pt in (PAWN, BISHOP, QUEEN):
+                    attackers |= get_bishop_attacks(end_sq, occ) & bq
+                if pt in (ROOK, QUEEN):
+                    attackers |= get_rook_attacks(end_sq, occ) & rq
+                swap = SEE_VALUES[pt] - swap
+                break
+
+        if swap < res:
+            break
+
+        stm ^= 1
+
+    return bool(res)
