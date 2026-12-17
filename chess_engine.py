@@ -7,14 +7,15 @@ from chess_board import (
     wP, bP, wB, bB, wR, bR, wQ, bQ, wK, bK,
     move_start, move_end, move_is_ep, move_captured,
     move_promo, move_is_castle, gen_legal_moves, gen_tactical_moves,
-    make_move, undo_move, attackers_to,
-    get_bishop_attacks, get_rook_attacks,
+    make_move, undo_move, make_null_move, undo_null_move,
+    has_non_pawn_material, is_pseudo_legal, is_legal,
+    attackers_to, get_bishop_attacks, get_rook_attacks,
 )
 import time
 
 nodes = 0
 
-SEE_VALUES = (100, 300, 320, 500, 900, 20000, 0)
+SEE_VALUES = (100, 320, 330, 500, 900, 20000, 0)
 
 # Piece-Square Tables from Tomasz Michniewski's Simplified Evaluation Function
 piece_value = [100, 320, 330, 500, 900, 0, 0]
@@ -116,9 +117,9 @@ king_eg_position_scores[wK] = white_king_eg_pst
 king_eg_position_scores[bK] = tuple(white_king_eg_pst[sq ^ 56] for sq in range(64))
 
 ENDGAME_MATERIAL_THRESHOLD = 2000
-
 CHECKMATE = 1_000_000
-DEPTH = 4
+MAX_PLY = 64
+DEPTH = 8
 MAX_Q_DEPTH = 8  # Cap quiescence
 
 EXACT = 0
@@ -127,6 +128,14 @@ UPPER_BOUND = 2
 
 TT_MASK = (1 << 20) - 1
 transposition_table = {}
+killer_moves = [[0, 0] for _ in range(MAX_PLY)]
+
+def store_killer(ply, move):
+    if ply >= MAX_PLY or move_captured(move) or move_promo(move):
+        return
+    if killer_moves[ply][0] != move:
+        killer_moves[ply][1] = killer_moves[ply][0]
+        killer_moves[ply][0] = move
 
 def score_to_tt(score, ply):
     if score > CHECKMATE - 1000:
@@ -134,7 +143,6 @@ def score_to_tt(score, ply):
     if score < -CHECKMATE + 1000:
         return score - ply
     return score
-
 
 def score_from_tt(score, ply):
     if score > CHECKMATE - 1000:
@@ -166,15 +174,23 @@ def store_tt_entry(key, depth, score, flag, best_move, ply):
         "best_move": best_move,
     }
 
-def score_moves(moves, board, tt_move=None, pv_move=None):
+def score_moves(moves, gs, ply, tt_move=None, pv_move=None):
+    k1, k2 = killer_moves[ply] if ply < MAX_PLY else (0, 0)
     scores = []
     for move in moves:
         if move == tt_move:
             scores.append(2_000_000)
         elif move == pv_move:
             scores.append(1_500_000)
+        elif move_captured(move) or move_promo(move):
+            base = move_priority(move, gs)
+            scores.append((1_000_000 if see_ge(gs, move, 0) else -500_000) + base)
+        elif move == k1:
+            scores.append(900_000)
+        elif move == k2:
+            scores.append(850_000)
         else:
-            scores.append(move_priority(move, board))
+            scores.append(move_priority(move, gs))
     return scores
 
 def pick_next_move(moves, scores, start_idx):
@@ -227,13 +243,14 @@ def find_best_move(gs, legal_moves=None, return_queue=None):
 
 def negamax(
     gs, depth, alpha, beta, color_multiplier,
-    ply=0, pv_move=None, root_moves=None
+    ply=0, pv_move=None, root_moves=None, allow_null=True
 ):
     global next_move, nodes
     nodes += 1
 
     original_alpha = alpha
     original_beta = beta
+    in_check = bool(gs["checkers"])
 
     if (ply > 0 and gs["repetition_counts"].get(gs["zobrist_hash"], 0) >= 2) or gs["half_move_clock"] >= 100:
         return 0
@@ -270,28 +287,74 @@ def negamax(
             q_depth=0
         )
 
+    if (
+        allow_null
+        and ply > 0
+        and depth >= 3
+        and not in_check
+        and has_non_pawn_material(gs, gs["white_move"])
+    ):
+        R = 2
+        make_null_move(gs)
+        null_score = -negamax(
+            gs,
+            depth - 1 - R,
+            -beta,
+            -beta + 1,
+            -color_multiplier,
+            ply=ply + 1,
+            allow_null=False,
+        )
+        undo_null_move(gs)
+
+        if null_score >= beta:
+            return beta
+
     moves = list(root_moves) if root_moves is not None else gen_legal_moves(gs)
     if not moves:
-        return -(CHECKMATE - ply) if gs["checkers"] else 0
+        return -(CHECKMATE - ply) if in_check else 0
 
-    move_scores = score_moves(moves, gs["board"], tt_move=tt_move, pv_move=pv_move)
+    move_scores = score_moves(moves, gs, ply, tt_move=tt_move, pv_move=pv_move)
 
     max_score = -CHECKMATE
     best_move = None
 
     for i in range(len(moves)):
         move = pick_next_move(moves, move_scores, i)
+        is_tactical = bool(move_captured(move) or move_promo(move))
 
         make_move(gs, move)
+        gives_check = bool(gs["checkers"])
 
-        score = -negamax(
-            gs,
-            depth - 1,
-            -beta,
-            -alpha,
-            -color_multiplier,
-            ply=ply + 1,
-        )
+        if i >= 4 and depth >= 3 and not in_check and not gives_check and not is_tactical:
+            score = -negamax(
+                gs,
+                depth - 2,
+                -alpha - 1,
+                -alpha,
+                -color_multiplier,
+                ply=ply + 1,
+                allow_null=True
+            )
+            if score > alpha:
+                score = -negamax(
+                gs,
+                depth - 1,
+                -beta,
+                -alpha,
+                -color_multiplier,
+                ply=ply + 1,
+                allow_null=True)
+        else:
+            score = -negamax(
+                gs,
+                depth - 1,
+                -beta,
+                -alpha,
+                -color_multiplier,
+                ply=ply + 1,
+                allow_null=True
+            )
 
         undo_move(gs)
 
@@ -303,6 +366,7 @@ def negamax(
 
         alpha = max(alpha, max_score)
         if alpha >= beta:
+            store_killer(ply, move)
             break
 
     if max_score <= original_alpha:
@@ -316,10 +380,16 @@ def negamax(
         store_tt_entry(position_key, depth, max_score, flag, best_move, ply)
     return max_score
 
-def move_priority(move, board):
+def move_priority(move, gs):
+    board = gs["board"]
     score = 0
     captured = move_captured(move)
-    piece_moved = board[move_start(move)]
+    start_sq = move_start(move)
+    end_sq = move_end(move)
+    piece_moved = board[start_sq]
+    piece_type = piece_moved >> 1
+    ally_color = piece_moved & COLOR_MASK
+    enemy_color = ally_color ^ COLOR_MASK
     promo = move_promo(move)
 
     if captured:
@@ -341,6 +411,14 @@ def move_priority(move, board):
         if move_is_castle(move):  # Reward AI for castling
             score += 15
 
+    end_bit = 1 << end_sq
+    enemy_threats_by = gs["threats_by"][enemy_color]
+    for attacker_pt in range(piece_type):
+        if enemy_threats_by[attacker_pt] & end_bit:
+            score -= piece_value[piece_type] - piece_value[attacker_pt] // 2
+            break
+
+
     return score
 
 def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
@@ -349,6 +427,9 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
 
     if (ply > 0 and gs["repetition_counts"].get(gs["zobrist_hash"], 0) >= 2) or gs["half_move_clock"] >= 100:
         return 0
+
+    if ply >= MAX_PLY:
+        return color_multiplier * score_board(gs)
 
     in_check = bool(gs["checkers"])
 
@@ -369,7 +450,7 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
             return -(CHECKMATE - ply)
 
     board = gs["board"]
-    scores = [move_priority(m, board) for m in moves]
+    scores = [move_priority(m, gs) for m in moves]
 
     for i in range(len(moves)):
         move = pick_next_move(moves, scores, i)
@@ -378,6 +459,8 @@ def quiescence(gs, alpha, beta, color_multiplier, ply=0, q_depth=0):
         if not in_check and not move_promo(move):
             captured_val = piece_value[PAWN if move_is_ep(move) else (board[move_end(move)] >> 1)]
             if stand_pat + captured_val + 150 < alpha:
+                continue
+            if not see_ge(gs, move, 0):
                 continue
 
         make_move(gs, move)
@@ -443,6 +526,10 @@ def score_board(gs):
         + eg_phase * king_eg_position_scores[bK][gs["bk_pos"]]
     )
     score += int(wk_score - bk_score)
+
+    w_control = gs["threats"][WHITE].bit_count()
+    b_control = gs["threats"][BLACK].bit_count()
+    score += 2 * (w_control - b_control)
 
     return score
 
