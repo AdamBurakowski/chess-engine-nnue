@@ -70,6 +70,9 @@ FEN_PIECE_MAP = {
     "p": bP, "n": bN, "b": bB, "r": bR, "q": bQ, "k": bK,
 }
 
+PROMO_CHAR_TO_PIECE = {"n": KNIGHT, "b": BISHOP, "r": ROOK, "q": QUEEN}
+SYMBOL_TO_PIECE = {"N": KNIGHT, "B": BISHOP, "R": ROOK, "Q": QUEEN, "K": KING}
+
 BETWEEN = [[0] * 64 for _ in range(64)]
 LINE = [[0] * 64 for _ in range(64)]
 
@@ -748,6 +751,169 @@ def undo_null_move(gs):
     gs["checkers"] = prev_checkers
     gs["pinned"] = prev_pinned
 
+def is_pseudo_legal(gs, move):
+    if move == 0:
+        return False
+
+    start_sq = move & 0x3F
+    end_sq = (move >> 6) & 0x3F
+    flags = (move >> 12) & 0xF
+
+    # 676767!
+    if flags in (6, 7):
+        return False
+
+    board = gs["board"]
+    piece = board[start_sq]
+    if piece == EMPTY:
+        return False
+
+    ally_color = WHITE if gs["white_move"] else BLACK
+    if (piece & COLOR_MASK) != ally_color:
+        return False
+
+    enemy_color = ally_color ^ COLOR_MASK
+    ptype = piece >> 1
+    target = board[end_sq]
+
+    if target != EMPTY:
+        if (target & COLOR_MASK) == ally_color or (target >> 1) == KING:
+            return False
+
+    is_promo = bool(flags & FLAG_PROMO)
+    is_capture_flag = bool(flags & FLAG_CAPTURE)
+    is_ep = flags == FLAG_EP
+    is_castle = flags in (FLAG_KINGSIDE, FLAG_QUEENSIDE)
+    is_double = flags == FLAG_DOUBLE_PUSH
+
+    if ptype != PAWN and (is_promo or is_ep or is_double):
+        return False
+    if ptype != KING and is_castle:
+        return False
+
+    if is_ep:
+        if target != EMPTY or end_sq != gs["en_passant_possible"]:
+            return False
+    else:
+        if (target != EMPTY) != is_capture_flag:
+            return False
+
+    occ_all = gs["occ_all"]
+    end_bit = 1 << end_sq
+
+    if ptype == PAWN:
+        forward = -8 if ally_color == WHITE else 8
+        start_rank = 6 if ally_color == WHITE else 1
+        promo_rank = 0 if ally_color == WHITE else 7
+
+        if is_promo != ((end_sq >> 3) == promo_rank):
+            return False
+
+        if is_ep:
+            if not (PAWN_ATTACKS[ally_color][start_sq] & end_bit):
+                return False
+            cp_sq = (start_sq & 56) | (end_sq & 7)
+            if board[cp_sq] != ((PAWN << 1) | enemy_color):
+                return False
+        elif is_capture_flag:
+            if not (PAWN_ATTACKS[ally_color][start_sq] & end_bit):
+                return False
+        elif is_double:
+            if (start_sq >> 3) != start_rank:
+                return False
+            if end_sq != start_sq + (forward << 1):
+                return False
+            if board[start_sq + forward] != EMPTY:
+                return False
+        else:
+            if end_sq != start_sq + forward:
+                return False
+
+    elif ptype == KING:
+        if is_castle:
+            rights = gs["castling_rights"]
+            threats = gs["threats"][enemy_color]
+            if ally_color == WHITE:
+                if flags == FLAG_KINGSIDE:
+                    if not (rights & WKS) or start_sq != 60 or end_sq != 62:
+                        return False
+                    if (occ_all & ((1 << 61) | (1 << 62))) or (threats & ((1 << 60) | (1 << 61) | (1 << 62))):
+                        return False
+                else:
+                    if not (rights & WQS) or start_sq != 60 or end_sq != 58:
+                        return False
+                    if (occ_all & ((1 << 57) | (1 << 58) | (1 << 59))) or (threats & ((1 << 60) | (1 << 59) | (1 << 58))):
+                        return False
+            else:
+                if flags == FLAG_KINGSIDE:
+                    if not (rights & BKS) or start_sq != 4 or end_sq != 6:
+                        return False
+                    if (occ_all & ((1 << 5) | (1 << 6))) or (threats & ((1 << 4) | (1 << 5) | (1 << 6))):
+                        return False
+                else:
+                    if not (rights & BQS) or start_sq != 4 or end_sq != 2:
+                        return False
+                    if (occ_all & ((1 << 1) | (1 << 2) | (1 << 3))) or (threats & ((1 << 4) | (1 << 3) | (1 << 2))):
+                        return False
+        else:
+            if not (KING_ATTACKS[start_sq] & end_bit):
+                return False
+
+    elif ptype == KNIGHT:
+        if not (KNIGHT_ATTACKS[start_sq] & end_bit):
+            return False
+    elif ptype == BISHOP:
+        if not (get_bishop_attacks(start_sq, occ_all) & end_bit):
+            return False
+    elif ptype == ROOK:
+        if not (get_rook_attacks(start_sq, occ_all) & end_bit):
+            return False
+    elif ptype == QUEEN:
+        if not (get_queen_attacks(start_sq, occ_all) & end_bit):
+            return False
+
+    checkers = gs["checkers"]
+    if checkers and ptype != KING:
+        if checkers & (checkers - 1):
+            return False
+        king_sq = gs["wk_pos"] if ally_color == WHITE else gs["bk_pos"]
+        checker_sq = checkers.bit_length() - 1
+        evasion_mask = BETWEEN[king_sq][checker_sq] | checkers
+        if is_ep:
+            cp_sq = (start_sq & 56) | (end_sq & 7)
+            if not ((evasion_mask & end_bit) or (checkers == (1 << cp_sq))):
+                return False
+        elif not (evasion_mask & end_bit):
+            return False
+
+    return True
+
+def is_legal(gs, move):
+    start_sq = move & 0x3F
+    end_sq = (move >> 6) & 0x3F
+    ally_color = WHITE if gs["white_move"] else BLACK
+    enemy_color = ally_color ^ COLOR_MASK
+    king_sq = gs["wk_pos"] if ally_color == WHITE else gs["bk_pos"]
+
+    if move_is_ep(move):
+        cp_sq = (start_sq & 56) | (end_sq & 7)
+        occ_after_ep = gs["occ_all"] ^ (1 << start_sq) ^ (1 << cp_sq) ^ (1 << end_sq)
+        bitboards = gs["bitboards"]
+        enemy_rq = bitboards[(ROOK << 1) | enemy_color] | bitboards[(QUEEN << 1) | enemy_color]
+        enemy_bq = bitboards[(BISHOP << 1) | enemy_color] | bitboards[(QUEEN << 1) | enemy_color]
+        return not (
+            (get_rook_attacks(king_sq, occ_after_ep) & enemy_rq)
+            or (get_bishop_attacks(king_sq, occ_after_ep) & enemy_bq)
+        )
+
+    if start_sq == king_sq:
+        return not bool(gs["threats"][enemy_color] & (1 << end_sq))
+
+    if gs["pinned"] & (1 << start_sq):
+        return bool(LINE[king_sq][start_sq] & (1 << end_sq))
+
+    return True
+
 def gen_legal_moves(gs, quiet=True):
     moves = []
     board = gs["board"]
@@ -1176,6 +1342,32 @@ def move_to_uci(move):
     promo = PIECE_SYMBOLS[move_promo(move)].lower() if move_promo(move) else ""
     return sq_to_algebraic(move_start(move)) + sq_to_algebraic(move_end(move)) + promo
 
+def uci_to_move(gs, uci_str, legal_moves=None):
+    uci = uci_str.strip().lower()
+    if len(uci) not in (4, 5):
+        raise ValueError(f"Invalid UCI move: {uci_str}")
+
+    start_sq = algebraic_to_sq(uci[0:2])
+    end_sq = algebraic_to_sq(uci[2:4])
+    promo = 0
+    if len(uci) == 5:
+        promo = PROMO_CHAR_TO_PIECE.get(uci[4], -1)
+        if promo == -1:
+            raise ValueError(f"Invalid UCI promotion piece: {uci_str}")
+
+    if legal_moves is None:
+        legal_moves = gen_legal_moves(gs)
+
+    for move in legal_moves:
+        if (
+            move_start(move) == start_sq
+            and move_end(move) == end_sq
+            and move_promo(move) == promo
+        ):
+            return move
+
+    raise ValueError(f"Illegal or unrecognized UCI move: {uci_str}")
+
 def move_to_san(gs, move, legal_moves=None):
     if legal_moves is None:
         legal_moves = gen_legal_moves(gs)
@@ -1229,3 +1421,80 @@ def move_to_san(gs, move, legal_moves=None):
 
     return san
 
+def algebraic_to_sq(alg):
+    if len(alg) != 2 or not ("a" <= alg[0] <= "h") or not ("1" <= alg[1] <= "8"):
+        raise ValueError(f"Invalid algebraic square: {alg}")
+    c = ord(alg[0]) - ord("a")
+    r = 8 - int(alg[1])
+    return (r << 3) | c
+
+def san_to_move(gs, san_str, legal_moves=None):
+    if legal_moves is None:
+        legal_moves = gen_legal_moves(gs)
+
+    token = san_str.strip().rstrip("+#!?")
+    if not token:
+        raise ValueError(f"Empty SAN move: {san_str}")
+
+    # Some write castle as 0-0-0 and others as O-O-O
+    normalized_castle = token.replace("0", "O").upper()
+    if normalized_castle in ("O-O", "O-O-O"):
+        target_file = 6 if normalized_castle == "O-O" else 2
+        for move in legal_moves:
+            if move_is_castle(move) and (move_end(move) & 7) == target_file:
+                return move
+        raise ValueError(f"Illegal castling move: {san_str}")
+
+    promo = 0
+    if "=" in token:
+        token, promo_part = token.split("=", 1)
+        if len(promo_part) != 1 or promo_part.lower() not in PROMO_CHAR_TO_PIECE:
+            raise ValueError(f"Invalid SAN promotion: {san_str}")
+        promo = PROMO_CHAR_TO_PIECE[promo_part.lower()]
+    elif token[-1] in ("Q", "R", "B", "N") and len(token) >= 3 and token[-2].isdigit():
+        promo = PROMO_CHAR_TO_PIECE[token[-1].lower()]
+        token = token[:-1]
+
+    if len(token) < 2:
+        raise ValueError(f"Malformed SAN move: {san_str}")
+
+    end_sq = algebraic_to_sq(token[-2:])
+    prefix = token[:-2]
+
+    if prefix and prefix[0] in SYMBOL_TO_PIECE:
+        ptype = SYMBOL_TO_PIECE[prefix[0]]
+        disambig = prefix[1:].replace("x", "")
+    else:
+        ptype = PAWN
+        disambig = prefix.replace("x", "")
+
+    disambig_file = None
+    disambig_rank = None
+    for ch in disambig:
+        if "a" <= ch <= "h":
+            disambig_file = ord(ch) - ord("a")
+        elif "1" <= ch <= "8":
+            disambig_rank = 8 - int(ch)
+        else:
+            raise ValueError(f"Invalid disambiguation in SAN move: {san_str}")
+
+    board = gs["board"]
+    matches = []
+    for move in legal_moves:
+        if move_is_castle(move):
+            continue
+        if move_end(move) != end_sq or move_promo(move) != promo:
+            continue
+        start_sq = move_start(move)
+        if (board[start_sq] >> 1) != ptype:
+            continue
+        if disambig_file is not None and (start_sq & 7) != disambig_file:
+            continue
+        if disambig_rank is not None and (start_sq >> 3) != disambig_rank:
+            continue
+        matches.append(move)
+
+    if len(matches) != 1:
+        raise ValueError(f"SAN move '{san_str}' matched {len(matches)} legal moves")
+
+    return matches[0]
