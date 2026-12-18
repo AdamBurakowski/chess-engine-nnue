@@ -2,37 +2,17 @@
 
 # Backend Stuff
 import random
-
-# Deterministic keys: the same program run always uses the same Zobrist table.
-zobrist_rng = random.Random(0xC0FFEE)
-
-WHITE, BLACK = 0, 1
-PAWN, KNIGHT, BISHOP, ROOK = 0, 1, 2, 3
-QUEEN, KING, NO_TYPE = 4, 5, 6
-
-wP, bP = 0, 1
-wN, bN = 2, 3
-wB, bB = 4, 5
-wR, bR = 6, 7
-wQ, bQ = 8, 9
-wK, bK = 10, 11
-EMPTY = 12
-EM = EMPTY
-COLOR_MASK = 1
+from defs import *
+from zobrist import (
+    ZOBRIST_CASTLING, ZOBRIST_EP, ZOBRIST_PIECES, ZOBRIST_SIDE,
+    compute_pawn_hash, compute_zobrist_hash,
+)
 
 PIECES = (wP, wR, wN, wB, wQ, wK, bP, bR, bN, bB, bQ, bK)
-
-ZOBRIST_PIECES = [
-    [zobrist_rng.getrandbits(64) for _ in range(64)] if p in PIECES else [0] * 64 for p in range(12)]
-ZOBRIST_SIDE = zobrist_rng.getrandbits(64)
-ZOBRIST_CASTLING = [zobrist_rng.getrandbits(64) for _ in range(16)]
-ZOBRIST_EP = [zobrist_rng.getrandbits(64) for _ in range(8)]
 
 PAWN_ATTACKS = [[0] * 64 for _ in range(2)]
 KNIGHT_ATTACKS = [0] * 64
 KING_ATTACKS = [0] * 64
-
-MASK_64 = 0xFFFFFFFFFFFFFFFF
 
 ROOK_MASKS = [0] * 64
 BISHOP_MASKS = [0] * 64
@@ -43,38 +23,12 @@ BISHOP_SHIFTS = [0] * 64
 ROOK_ATTACKS = [None] * 64
 BISHOP_ATTACKS = [None] * 64
 
-NOT_A_FILE = 0xFEFEFEFEFEFEFEFE
-NOT_H_FILE = 0x7F7F7F7F7F7F7F7F
-RANK_1 = 0xFF00000000000000
-RANK_3 = 0x0000FF0000000000
-RANK_6 = 0x0000000000FF0000
-RANK_8 = 0x00000000000000FF
-
-WKS = 1  # 0001
-BKS = 2  # 0010
-WQS = 4  # 0100
-BQS = 8  # 1000
-
-FLAG_QUIET       = 0x0
-FLAG_DOUBLE_PUSH = 0x1
-FLAG_KINGSIDE    = 0x2
-FLAG_QUEENSIDE   = 0x3
-FLAG_CAPTURE     = 0x4
-FLAG_EP          = 0x5
-FLAG_PROMO       = 0x8
-
-STARTING_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-
-FEN_PIECE_MAP = {
-    "P": wP, "N": wN, "B": wB, "R": wR, "Q": wQ, "K": wK,
-    "p": bP, "n": bN, "b": bB, "r": bR, "q": bQ, "k": bK,
-}
-
-PROMO_CHAR_TO_PIECE = {"n": KNIGHT, "b": BISHOP, "r": ROOK, "q": QUEEN}
-SYMBOL_TO_PIECE = {"N": KNIGHT, "B": BISHOP, "R": ROOK, "Q": QUEEN, "K": KING}
-
 BETWEEN = [[0] * 64 for _ in range(64)]
 LINE = [[0] * 64 for _ in range(64)]
+
+GEN_ALL = 0     # everything
+GEN_NOISY = 1   # captures, en passant, promo
+GEN_QUIET = 2   # non-capture, non-promo moves, castling
 
 
 def init_between_line_tables():
@@ -378,80 +332,27 @@ def create_game_state(fen=STARTING_FEN):
         "state_log": [],
         "half_move_clock": half_move_clock,
         "zobrist_hash": 0,
+        "pawn_hash": 0,
         "position_history": [],
         "repetition_counts": {},
     }
 
-    # Zobrist Hash
-    zobrist_hash = compute_zobrist_hash(gs)
+    update_threats(gs)
+
+    # Hashes
+    ep_file = (
+        en_passant_possible & 7
+        if has_legal_ep(gs, en_passant_possible)
+        else -1
+    )
+    gs["ep_hash_file"] = ep_file
+    zobrist_hash = compute_zobrist_hash(gs, ep_file=ep_file)
     gs["zobrist_hash"] = zobrist_hash
+    gs["pawn_hash"] = compute_pawn_hash(gs)
     gs["position_history"] = [zobrist_hash]
     gs["repetition_counts"] = {zobrist_hash: 1}
-    update_threats(gs)
 
     return gs
-
-def verify_bitboards(gs):
-    expected_bb = [0] * 12
-    expected_occ = [0] * 2
-    expected_wk = -1
-    expected_bk = -1
-
-    for sq, piece in enumerate(gs["board"]):
-        if piece != EMPTY:
-            bit = 1 << sq
-            expected_bb[piece] |= bit
-            expected_occ[piece & COLOR_MASK] |= bit
-            if piece == wK:
-                expected_wk = sq
-            elif piece == bK:
-                expected_bk = sq
-
-    assert gs["bitboards"] == expected_bb, "Piece bitboard desync!"
-    assert gs["occ"][WHITE] == expected_occ[WHITE], "occ_w desync!"
-    assert gs["occ"][BLACK] == expected_occ[BLACK], "occ_b desync!"
-    assert gs["occ_all"] == (expected_occ[WHITE] | expected_occ[BLACK]), "occ_all desync!"
-    assert gs["wk_pos"] == expected_wk, "wk_pos desync!"
-    assert gs["bk_pos"] == expected_bk, "bk_pos desync!"
-
-    saved_tactical = (
-        gs["threats"],
-        list(gs["threats_by"]),
-        gs["checkers"],
-        gs["pinned"],
-    )
-    update_threats(gs)
-    assert gs["threats"] == saved_tactical[0], "threats desync!"
-    assert gs["threats_by"] == saved_tactical[1], "threats_by desync!"
-    assert gs["checkers"] == saved_tactical[2], "checkers desync!"
-    assert gs["pinned"] == saved_tactical[3], "pinned desync!"
-
-    king_sq = gs["wk_pos"] if gs["white_move"] else gs["bk_pos"]
-    enemy_color = BLACK if gs["white_move"] else WHITE
-    assert bool(gs["checkers"]) == is_square_attacked(gs, king_sq, enemy_color), "checkers/attack oracle mismatch!"
-
-def verify_zobrist_hash(gs):
-    calculated = compute_zobrist_hash(gs)
-
-    if calculated != gs["zobrist_hash"]:
-        raise AssertionError(
-            f"Zobrist mismatch: "
-            f"stored={gs['zobrist_hash']:#018x}, "
-            f"calculated={calculated:#018x}"
-        )
-
-def compute_zobrist_hash(gs):
-    board = gs["board"]
-    h = 0
-    for sq, piece in enumerate(gs["board"]):
-        if piece != EMPTY:
-            h ^= ZOBRIST_PIECES[piece][sq]
-    if not gs["white_move"]:
-        h ^= ZOBRIST_SIDE
-    h ^= ZOBRIST_CASTLING[gs["castling_rights"]]
-    if gs["en_passant_possible"] != -1:
-        h ^= ZOBRIST_EP[gs["en_passant_possible"] & 7]
-    return h
 
 def is_threefold_repetition(gs):
     return gs["repetition_counts"].get(gs["zobrist_hash"], 0) >= 3
@@ -475,6 +376,55 @@ def get_game_outcome(gs, legal_moves):
         return "Draw by insufficient material"
     return None
 
+def has_legal_ep(gs, ep_sq):
+    if ep_sq == -1:
+        return False
+
+    white_move = gs["white_move"]
+    board = gs["board"]
+    bitboards = gs["bitboards"]
+    occ_all = gs["occ_all"]
+    checkers = gs["checkers"]
+    ep_bit = 1 << ep_sq
+
+    if white_move:
+        expected_rank, cp_sq, king_sq = 2, ep_sq + 8, gs["wk_pos"]
+        pawns, enemy_pawn = bitboards[wP], bP
+        enemy_rq = bitboards[bR] | bitboards[bQ]
+        enemy_bq = bitboards[bB] | bitboards[bQ]
+        ep_attackers = PAWN_ATTACKS[BLACK][ep_sq] & pawns
+    else:
+        expected_rank, cp_sq, king_sq = 5, ep_sq - 8, gs["bk_pos"]
+        pawns, enemy_pawn = bitboards[bP], wP
+        enemy_rq = bitboards[wR] | bitboards[wQ]
+        enemy_bq = bitboards[wB] | bitboards[wQ]
+        ep_attackers = PAWN_ATTACKS[WHITE][ep_sq] & pawns
+
+    if (ep_sq >> 3) != expected_rank or not ep_attackers:
+        return False
+    if board[ep_sq] != EMPTY or board[cp_sq] != enemy_pawn:
+        return False
+
+    if checkers:
+        if checkers & (checkers - 1):
+            return False
+        checker_sq = checkers.bit_length() - 1
+        ev_mask = BETWEEN[king_sq][checker_sq] | checkers
+        if not ((ev_mask & ep_bit) or (checkers == (1 << cp_sq))):
+            return False
+
+    while ep_attackers:
+        lsb = ep_attackers & -ep_attackers
+        start_sq = lsb.bit_length() - 1
+        ep_attackers ^= lsb
+        occ_after_ep = occ_all ^ (1 << start_sq) ^ (1 << cp_sq) ^ ep_bit
+        if not (
+            (get_rook_attacks(king_sq, occ_after_ep) & enemy_rq)
+            or (get_bishop_attacks(king_sq, occ_after_ep) & enemy_bq)
+        ):
+            return True
+    return False
+
 def make_move(gs, move):
     board = gs["board"]
     bitboards = gs["bitboards"]
@@ -487,12 +437,19 @@ def make_move(gs, move):
     is_castle = move_is_castle(move)
 
     piece_moved = board[start_sq]
+    is_pawn = (piece_moved >> 1) == PAWN
     ally_color = piece_moved & COLOR_MASK
     enemy_color = ally_color ^ COLOR_MASK
     piece_captured = ((PAWN << 1) | enemy_color) if is_ep else board[end_sq]
 
+    old_castling_rights = gs["castling_rights"]
+    old_ep_file = gs["ep_hash_file"]
+    pawn_hash = gs["pawn_hash"]
+
     gs["state_log"].append((
         gs["zobrist_hash"],
+        pawn_hash,
+        old_ep_file,
         gs["half_move_clock"],
         gs["en_passant_possible"],
         gs["castling_rights"],
@@ -503,16 +460,13 @@ def make_move(gs, move):
         piece_captured,
     ))
 
-    old_castling_rights = gs["castling_rights"]
-    old_enpassant = gs["en_passant_possible"]
-
     start_bit = 1 << start_sq
     end_bit = 1 << end_sq
 
     zobrist = gs["zobrist_hash"]
     zobrist ^= ZOBRIST_CASTLING[old_castling_rights]
-    if old_enpassant != -1:
-        zobrist ^= ZOBRIST_EP[old_enpassant & 7]
+    if old_ep_file != -1:
+        zobrist ^= ZOBRIST_EP[old_ep_file]
 
     # MOVE LOGIC
     final_piece = ((promo) << 1 | ally_color) if promo else piece_moved
@@ -525,6 +479,10 @@ def make_move(gs, move):
 
     zobrist ^= ZOBRIST_PIECES[piece_moved][start_sq]
     zobrist ^= ZOBRIST_PIECES[final_piece][end_sq]
+    if is_pawn:
+        pawn_hash ^= ZOBRIST_PIECES[piece_moved][start_sq]
+        if not promo:
+            pawn_hash ^= ZOBRIST_PIECES[final_piece][end_sq]
 
     if piece_captured != EMPTY:
         cp_sq = ((start_sq) & 56 | (end_sq & 7)) if is_ep else end_sq
@@ -535,6 +493,8 @@ def make_move(gs, move):
         bitboards[piece_captured] ^= cp_bit
         occ[enemy_color] ^= cp_bit
         zobrist ^= ZOBRIST_PIECES[piece_captured][cp_sq]
+        if (piece_captured >> 1) == PAWN:
+            pawn_hash ^= ZOBRIST_PIECES[piece_captured][cp_sq]
 
     gs["move_log"].append(move)
 
@@ -551,9 +511,8 @@ def make_move(gs, move):
     elif piece_moved == bK:
         gs["bk_pos"] = end_sq
 
-    if (piece_moved >> 1) == PAWN and abs(start_sq - end_sq) == 16:
+    if is_pawn and abs(start_sq - end_sq) == 16:
         gs["en_passant_possible"] = (start_sq + end_sq) >> 1
-        zobrist ^= ZOBRIST_EP[gs["en_passant_possible"] & 7]
     else:
         gs["en_passant_possible"] = -1
 
@@ -578,17 +537,30 @@ def make_move(gs, move):
     update_castling_rights(gs, start_sq, end_sq, piece_moved, piece_captured)
     zobrist ^= ZOBRIST_CASTLING[gs["castling_rights"]]
 
+    update_threats(gs)
+
+    ep_sq = gs["en_passant_possible"]
+    if ep_sq != -1 and has_legal_ep(gs, ep_sq):
+        ep_file = ep_sq & 7
+        zobrist ^= ZOBRIST_EP[ep_file]
+    else:
+        ep_file = -1
+
+    gs["ep_hash_file"] = ep_file
+    gs["pawn_hash"] = pawn_hash
     gs["zobrist_hash"] = zobrist
     gs["position_history"].append(zobrist)
     update_repetition_history(gs, zobrist)
 
-    update_threats(gs)
-
     return True
 
 def make_null_move(gs):
+    old_ep_file = gs["ep_hash_file"]
+
     gs["state_log"].append((
         gs["zobrist_hash"],
+        gs["pawn_hash"],
+        old_ep_file,
         gs["half_move_clock"],
         gs["en_passant_possible"],
         gs["castling_rights"],
@@ -600,12 +572,12 @@ def make_null_move(gs):
     ))
 
     zobrist = gs["zobrist_hash"] ^ ZOBRIST_SIDE
-    old_ep = gs["en_passant_possible"]
-    if old_ep != -1:
-        zobrist ^= ZOBRIST_EP[old_ep & 7]
+    if old_ep_file != -1:
+        zobrist ^= ZOBRIST_EP[old_ep_file]
 
     gs["white_move"] = not gs["white_move"]
     gs["en_passant_possible"] = -1
+    gs["ep_hash_file"] = -1
     gs["half_move_clock"] += 1
     gs["zobrist_hash"] = zobrist
 
@@ -649,6 +621,8 @@ def undo_move(gs):
         move = gs["move_log"].pop()
         (
             prev_hash,
+            prev_pawn_hash,
+            prev_ep_file,
             prev_half_move,
             prev_ep,
             prev_castling,
@@ -720,6 +694,8 @@ def undo_move(gs):
 
         gs["occ_all"] = occ[WHITE] | occ[BLACK]
         gs["zobrist_hash"] = prev_hash
+        gs["pawn_hash"] = prev_pawn_hash
+        gs["ep_hash_file"] = prev_ep_file
         gs["half_move_clock"] = prev_half_move
         gs["en_passant_possible"] = prev_ep
         gs["castling_rights"] = prev_castling
@@ -731,6 +707,8 @@ def undo_move(gs):
 def undo_null_move(gs):
     (
         prev_hash,
+        prev_pawn_hash,
+        prev_ep_file,
         prev_half_move,
         prev_ep,
         prev_castling,
@@ -746,6 +724,8 @@ def undo_null_move(gs):
     gs["castling_rights"] = prev_castling
     gs["half_move_clock"] = prev_half_move
     gs["zobrist_hash"] = prev_hash
+    gs["pawn_hash"] = prev_pawn_hash
+    gs["ep_hash_file"] = prev_ep_file
     gs["threats"] = prev_threats
     gs["threats_by"] = prev_threats_by
     gs["checkers"] = prev_checkers

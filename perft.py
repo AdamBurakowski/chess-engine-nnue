@@ -1,9 +1,79 @@
+from collections import Counter
+
 import sys
 import time
 from chess_board import (
-    STARTING_FEN, create_game_state, gen_legal_moves,
-    make_move, undo_move, verify_bitboards, verify_zobrist_hash
+    create_game_state, gen_legal_moves, has_legal_ep,
+    is_square_attacked, make_move, undo_move, update_threats,
 )
+from defs import BLACK, COLOR_MASK, EMPTY, STARTING_FEN, WHITE, bK, wK
+from zobrist import compute_pawn_hash, compute_zobrist_hash, verify_zobrist_tables
+
+
+def verify_bitboards(gs):
+    expected_bb = [0] * 12
+    expected_occ = [0] * 2
+    expected_wk = -1
+    expected_bk = -1
+
+    for sq, piece in enumerate(gs["board"]):
+        if piece != EMPTY:
+            bit = 1 << sq
+            expected_bb[piece] |= bit
+            expected_occ[piece & 1] |= bit
+            if piece == wK:
+                expected_wk = sq
+            elif piece == bK:
+                expected_bk = sq
+
+    assert gs["bitboards"] == expected_bb, "Piece bitboard desync!"
+    assert gs["occ"][WHITE] == expected_occ[WHITE], "occ_w desync!"
+    assert gs["occ"][BLACK] == expected_occ[BLACK], "occ_b desync!"
+    assert gs["occ_all"] == (expected_occ[WHITE] | expected_occ[BLACK]), "occ_all desync!"
+    assert gs["wk_pos"] == expected_wk, "wk_pos desync!"
+    assert gs["bk_pos"] == expected_bk, "bk_pos desync!"
+
+    saved_tactical = (
+        gs["threats"],
+        list(gs["threats_by"]),
+        gs["checkers"],
+        gs["pinned"],
+    )
+    update_threats(gs)
+    assert gs["threats"] == saved_tactical[0], "threats desync!"
+    assert gs["threats_by"] == saved_tactical[1], "threats_by desync!"
+
+    assert gs["checkers"] == saved_tactical[2], "checkers desync!"
+    assert gs["pinned"] == saved_tactical[3], "pinned desync!"
+
+    king_sq = gs["wk_pos"] if gs["white_move"] else gs["bk_pos"]
+    enemy_color = BLACK if gs["white_move"] else WHITE
+    assert bool(gs["checkers"]) == is_square_attacked(gs, king_sq, enemy_color), "checkers/attack oracle mismatch!"
+
+def verify_zobrist_hash(gs):
+    ep_sq = gs["en_passant_possible"]
+    expected_ep_file = (ep_sq & 7) if has_legal_ep(gs, ep_sq) else -1
+    assert gs["ep_hash_file"] == expected_ep_file, (
+        f"ep_hash_file mismatch: stored={gs['ep_hash_file']}, expected={expected_ep_file}"
+    )
+
+    calculated = compute_zobrist_hash(gs, ep_file=expected_ep_file)
+    if calculated != gs["zobrist_hash"]:
+        raise AssertionError(
+            f"Zobrist mismatch: stored={gs['zobrist_hash']:#018x}, calculated={calculated:#018x}"
+        )
+
+    calc_pawn = compute_pawn_hash(gs)
+    if calc_pawn != gs["pawn_hash"]:
+        raise AssertionError(
+            f"Pawn hash mismatch: stored={gs['pawn_hash']:#018x}, calculated={calc_pawn:#018x}"
+        )
+
+    assert gs["position_history"][-1] == gs["zobrist_hash"], "position_history tail mismatch!"
+    assert gs["repetition_counts"] == dict(Counter(gs["position_history"])), (
+        "repetition_counts desync!"
+    )
+
 
 def perft(gs, depth, verify=False):
     if depth == 0:
