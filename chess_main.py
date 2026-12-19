@@ -49,6 +49,15 @@ BLACK_HUMAN_BTN = (554, 440, 250, 82)
 BLACK_AI_BTN = (554, 540, 250, 82)
 CONFIRM_BTN = (397, 680, 230, 76)
 
+OUTCOME_TO_PGN_RESULT = {
+    "White wins by checkmate": "1-0",
+    "Black wins by checkmate": "0-1",
+    "Draw by stalemate": "1/2-1/2",
+    "Draw by threefold repetition": "1/2-1/2",
+    "Draw by fifty-move rule": "1/2-1/2",
+    "Draw by insufficient material": "1/2-1/2",
+}
+
 def load_sprites(p):
     sprites = {}
     for piece_code, file_name in PIECE_FILENAMES.items():
@@ -180,6 +189,33 @@ def undo_ply(fonts, ui):
     ui["engine_paused"] = not is_human_ply(ui)
     ui["log_scroll"] = max_log_scroll(ui["gs"], fonts["log"])
 
+def format_game_pgn(ui):
+    gs = ui["gs"]
+    outcome = get_game_outcome(gs, ui["legal_moves"])
+    result = OUTCOME_TO_PGN_RESULT.get(outcome, "*")
+
+    white_name = "Human" if ui["human_white"] else "Engine"
+    black_name = "Human" if ui["human_black"] else "Engine"
+
+    headers = [
+        '[Event "Szachy z Marcinkiem"]',
+        f'[White "{white_name}"]',
+        f'[Black "{black_name}"]',
+        f'[Result "{result}"]',
+    ]
+
+    sans = gs["san_log"]
+    tokens = []
+    for i in range(0, len(sans), 2):
+        move_num = i // 2 + 1
+        if i + 1 < len(sans):
+            tokens.append(f"{move_num}. {sans[i]} {sans[i + 1]}")
+        else:
+            tokens.append(f"{move_num}. {sans[i]}")
+    tokens.append(result)
+
+    return "\n".join(headers) + "\n\n" + " ".join(tokens)
+
 def handle_event(p, screen, clock, sprites, fonts, ui, event):
     if event.type == p.QUIT:
         ui["running"] = False
@@ -221,7 +257,7 @@ def handle_event(p, screen, clock, sprites, fonts, ui, event):
         elif event.key == p.K_r:
             reset_board(ui)
         elif event.key == p.K_e:
-            print(ui["gs"]["board"])
+            print("\n" + format_game_pgn(ui) + "\n")
 
 def is_valid_arrow(src, dst):
     if src is None or dst is None or src == dst:
@@ -368,6 +404,30 @@ def poll_engine(p, screen, clock, sprites, fonts, ui):
         chosen = ui["legal_moves"][0]
     if chosen is not None:
         exec_ply(p, screen, clock, sprites, fonts, ui, chosen, animate=True)
+
+# For future move handling
+def is_uci_format(text):
+    s = text.strip()
+    if len(s) not in (4, 5):
+        return False
+    if not ("a" <= s[0].lower() <= "h" and "1" <= s[1] <= "8"):
+        return False
+    if not ("a" <= s[2].lower() <= "h" and "1" <= s[3] <= "8"):
+        return False
+    if len(s) == 5 and s[4].lower() not in PROMO_CHAR_TO_PIECE:
+        return False
+    return True
+
+def parse_move(gs, move_str, legal_moves=None):
+    cleaned = move_str.strip()
+    if not cleaned:
+        raise ValueError("Enter a move")
+    if legal_moves is None:
+        legal_moves = gen_legal_moves(gs)
+
+    if is_uci_format(cleaned):
+        return uci_to_move(gs, cleaned, legal_moves)
+    return san_to_move(gs, cleaned, legal_moves)
 
 # RENDERING
 
