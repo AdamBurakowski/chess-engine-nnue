@@ -1,36 +1,29 @@
 # Szachy z Marcinkiem
 
-A from-scratch Python chess engine, Pygame GUI, and offline evaluation tuner. The project combines a bitwise 0x88 board representation, iterative deepening alpha-beta search, a multiprocess Pygame frontend, and a Ridge regression pipeline for tuning piece-square tables from Lichess evaluation data.
+A from-scratch Python chess engine, Pygame GUI, and perft verifier. The project combines piece-centric bitboard and mailbox board representation for fast move generation and O(1) square lookup, iterative deepening alpha-beta search with LMR/NMP/SEE, a multiprocess Pygame frontend.
 
 ## Features
 
-- **0x88 Bitwise Chess Engine (`chess_board.py`)**
-  - 0x88 board representation with bit-packed 29-bit move integers (`start_sq`, `end_sq`, `piece_moved`, `piece_captured`, `promo`, `is_ep`, `is_castle`).
-  - Incremental Zobrist hashing with threefold repetition tracking and fifty-move rule detection.
-  - Full legal move generation and algebraic notation.
-- **Alpha-Beta Search & Tapered Evaluation (`chess_engine.py`)**
-  - Iterative deepening Negamax search with Alpha-Beta pruning.
-  - Transposition table.
-  - Quiescence search
-  - Move ordering.
-  - Piece-Square Tables.
-  - Tapered middlegame/endgame king evaluation based on non-pawn material phase.
+- **Magic Bitboard Engine (`defs.py`, `zobrist.py`, `chess_board.py`)**
+  - Magic bitboards with dense piece indexing and 16-bit encoded moves.
+  - Pin-aware legal move generation using `BETWEEN` and `LINE` tables, plus per-side threat maps.
+  - `splitmix64`-seeded Zobrist hashing (including `ep_hash_file` and `pawn_hash`), threefold repetition tracking, and fifty-move rule detection.
+  - `undo_move` state/leak checks in `perft.py`.
+- **Search & Evaluation (`chess_engine.py`)**
+  - Iterative deepening Negamax with alpha-beta pruning, transposition table, and quiescence search.
+  - Move ordering with SEE, killer moves, LMR (late move reductions), and NMP (null-move pruning).
+  - Tapered middlegame/endgame evaluation.
 - **Pygame Frontend (`chess_main.py`)**
   - Supports **Human vs. Human**, **Human vs. AI**, and **AI vs. AI** modes.
-  - Runs engine search in a separate `multiprocessing.Process` so the UI stays responsive while thinking.
-  - Smooth piece movement animations, legal move / capture square highlights, interactive pawn promotion overlay, and a scrollable algebraic notation move log.
-- **Ridge Regression PST Tuner (`learner.py`)**
-  - Fits Piece-Square Tables (Pawns, Knights, Bishops, Rooks, Queens, and Middlegame/Endgame Kings) against Lichess evaluation datasets using closed-form L2-regularized Ridge regression.
-  - Filters positions by search depth, centipawn bounds, and quiescence stability before accumulating normal equations in batches.
+  - Smooth animations, legal move / capture highlights, interactive pawn promotion, right-click arrows, FEN loading, and a scrollable move log.
 
 ## Requirements
 
 - Python 3.10+
-- `pygame` (for `chess_main.py`)
-- `numpy` (for `learner.py`)
+- `pygame-ce` (for `chess_main.py`)
 
 ```bash
-pip install pygame numpy
+pip install pygame-ce
 ```
 
 ## Usage
@@ -46,35 +39,23 @@ python3 chess_main.py
 | Input | Action |
 | :--- | :--- |
 | **Left Click** | Select piece / make move / choose promotion piece |
+| **Right Click / Drag** | Draw board arrows |
 | **Mouse Wheel** (over right panel) | Scroll algebraic notation move log |
 | **`Left Arrow`** | Undo last ply |
 | **`SPACE`** | Pause / resume the engine |
 | **`R`** | Reset the board |
 | **`Esc`** | Cancel pending pawn promotion |
-| **`E`** | Print raw 0x88 board array to console |
+| **`E`** | Export PGN to the terminal |
 
 ### Tuning Piece-Square Tables
 
-`learner.py` expects a decompressed JSONL file of Lichess position evaluations containing `fen` and `evals` fields. You can download the official evaluation database from the [Lichess Open Database](https://database.lichess.org/#evals) and decompress the `.jsonl.zst` archive (e.g., via `zstd -d lichess_db_eval.jsonl.zst`).
+Tuner is a legacy feature only available on an outdated `test` branch.
+
+### Perft & Verification
 
 ```bash
-python3 learner.py [dataset_path] [position_limit] [tag]
+python3 perft.py <depth> [suite_name | all | fen] [--verify] (depth must be >= 1)
 ```
-
-**Examples:**
-
-```bash
-# Default: reads lichess_eval_subset.jsonl, keeps up to 100,000 quiet positions
-python3 learner.py
-
-# Tune on 500k positions with a custom output suffix
-python3 learner.py lichess_db_eval.jsonl 500k v1
-
-# Process the entire dataset
-python3 learner.py lichess_db_eval.jsonl all
-```
-
-Tuned weights are saved as Python tuples in `tuned_weights/weights_<timestamp>_kept<N>_a<ALPHA><tag>.py`, ready to be pasted into `chess_engine.py`.
 
 ## Project Structure
 
@@ -83,11 +64,11 @@ chess-engine-nnue/
 ├── chess_main.py
 ├── chess_board.py
 ├── chess_engine.py
+├── defs.py
+├── zobrist.py
+├── perft.py
 ├── pieces/
 │   ├── LICENSE
-│   └── ...
-├── learner.py
-├── tuned_weights/
 │   └── ...
 ├── LICENSE
 └── README.md
