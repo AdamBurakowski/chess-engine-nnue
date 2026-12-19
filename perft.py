@@ -3,10 +3,10 @@ from collections import Counter
 import sys
 import time
 from chess_board import (
-    create_game_state, gen_legal_moves, has_legal_ep,
+    create_game_state, gen_legal_moves, has_legal_ep, move_is_ep,
     is_square_attacked, make_move, undo_move, update_threats,
 )
-from defs import BLACK, COLOR_MASK, EMPTY, STARTING_FEN, WHITE, bK, wK
+from defs import BLACK, EMPTY, STARTING_FEN, WHITE, bK, wK
 from zobrist import compute_pawn_hash, compute_zobrist_hash, verify_zobrist_tables
 
 
@@ -82,17 +82,46 @@ def perft(gs, depth, verify=False):
     if depth == 1 and not verify:
         return len(moves)
 
+    if verify:
+        assert has_legal_ep(gs, gs["en_passant_possible"]) == any(
+            move_is_ep(m) for m in moves
+        ), "has_legal_ep / gen_legal_moves mismatch!"
+
     nodes = 0
     for move in moves:
-            make_move(gs, move)
-            if verify:
-                verify_bitboards(gs)
-                verify_zobrist_hash(gs)
-            nodes += perft(gs, depth - 1, verify=verify)
-            undo_move(gs)
-            if verify:
-                verify_bitboards(gs)
-                verify_zobrist_hash(gs)
+        if verify:
+            before = (
+                gs["white_move"],
+                gs["castling_rights"],
+                gs["en_passant_possible"],
+                gs["half_move_clock"],
+                len(gs["move_log"]),
+                len(gs["state_log"]),
+                len(gs["position_history"]),
+                gs["zobrist_hash"],
+                gs["pawn_hash"],
+            )
+        make_move(gs, move)
+        if verify:
+            verify_bitboards(gs)
+            verify_zobrist_hash(gs)
+        nodes += perft(gs, depth - 1, verify=verify)
+        undo_move(gs)
+        if verify:
+            verify_bitboards(gs)
+            verify_zobrist_hash(gs)
+            after = (
+                gs["white_move"],
+                gs["castling_rights"],
+                gs["en_passant_possible"],
+                gs["half_move_clock"],
+                len(gs["move_log"]),
+                len(gs["state_log"]),
+                len(gs["position_history"]),
+                gs["zobrist_hash"],
+                gs["pawn_hash"],
+            )
+            assert after == before, f"undo_move leak: before={before}, after={after}"
     return nodes
 
 PERFT_SUITE = {
@@ -137,6 +166,9 @@ if __name__ == "__main__":
 
     max_depth = int(args[0])
     target = args[1] if len(args) > 1 else "initialpos"
+
+    if verify_mode:
+        verify_zobrist_tables()
 
     if target == "all":
         for name, (fen, expected_table) in PERFT_SUITE.items():
